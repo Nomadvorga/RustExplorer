@@ -1,6 +1,6 @@
 [package]
 name="RustExplorer"
-version="0.1.0"
+version="0.1.1"
 edition="2021"
 [dependencies]
 windows-core="0.61.2"

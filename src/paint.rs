@@ -127,6 +127,7 @@ pub(super) unsafe fn text(
 }
 impl App {
     unsafe fn button(&mut self, dc: HDC, r: RECT, id: &str, glyph: &str, size: i32, enabled: bool) {
+        let expanded = !id.is_empty() && self.open_crumb == id;
         let mut col = if self.dark { 0xf2f2f2 } else { 0x191919 };
         if !enabled {
             col = if self.dark { 0x777777 } else { 0x999999 };
@@ -151,6 +152,23 @@ impl App {
                     let shade = (base + (highlight - base) * alpha).round() as u32;
                     fill(dc, r, shade * 0x10101, self.px(8));
                 }
+            } else if expanded {
+                let inset = self.px(4);
+                let highlight = RECT {
+                    top: r.top + inset,
+                    bottom: r.bottom - inset,
+                    ..r
+                };
+                fill(
+                    dc,
+                    highlight,
+                    if self.dark {
+                        mix(0x424242, 0x3b332e, self.activation.value())
+                    } else {
+                        0xebebeb
+                    },
+                    self.px(8),
+                );
             } else if inside(r, self.mouse) {
                 let v = (fraction(id) * 16.) as u32;
                 let bg = if id == "exit" {
@@ -164,6 +182,11 @@ impl App {
                 fill(dc, r, bg, self.px(8));
             }
         }
+        let glyph = if expanded && id.starts_with("folders:") {
+            "\u{e70d}"
+        } else {
+            glyph
+        };
         text(dc, r, glyph, col, self.px(size), true, false);
     }
     pub unsafe fn paint(&mut self, dest: HDC) {

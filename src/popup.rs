@@ -34,7 +34,6 @@ pub enum Style {
 struct Item<'a> {
     row: &'a Row,
     rect: RECT,
-    folder_icon: std::cell::OnceCell<crate::sidebar::Icon>,
 }
 
 // The window borrows this state only for the duration of show. Win32 can
@@ -43,7 +42,8 @@ struct Menu<'a> {
     items: Vec<Item<'a>>,
     strip: usize,
     strip_first: bool,
-    slide: Cell<Option<Instant>>,
+    slide: Cell<Option<Slide>>,
+    hidden: Cell<i32>,
     lines: Vec<i32>,
     dpi: i32,
     width: i32,
@@ -60,6 +60,104 @@ struct Menu<'a> {
     first: Cell<usize>,
     page: usize,
     wheel: Cell<i32>,
+}
+
+#[derive(Clone, Copy)]
+struct Slide {
+    start: Instant,
+    x: i32,
+    y: i32,
+    upwards: bool,
+}
+
+impl Style {
+    // Visible displacement of the bottom edge, sampled from Explorer at 96 DPI.
+    // Scale by the actual menu height, interpolate by time rather than frame count.
+    fn displacement(self, ms: f32, height: i32) -> i32 {
+        let (reference, samples): (f32, &[(u16, u16)]) = match self {
+            Self::Folders => (
+                164.,
+                &[
+                    (0, 39),
+                    (27, 27),
+                    (60, 17),
+                    (90, 11),
+                    (120, 7),
+                    (153, 3),
+                    (183, 1),
+                    (216, 0),
+                ],
+            ),
+            Self::New => (
+                284.,
+                &[
+                    (0, 93),
+                    (17, 72),
+                    (47, 48),
+                    (75, 31),
+                    (106, 20),
+                    (136, 12),
+                    (168, 7),
+                    (200, 3),
+                    (229, 1),
+                    (242, 0),
+                ],
+            ),
+            Self::Sort => (
+                234.,
+                &[
+                    (0, 64),
+                    (28, 44),
+                    (62, 28),
+                    (91, 18),
+                    (120, 11),
+                    (155, 6),
+                    (181, 3),
+                    (214, 1),
+                    (228, 0),
+                ],
+            ),
+            Self::View => (
+                362.,
+                &[
+                    (0, 90),
+                    (30, 60),
+                    (61, 39),
+                    (90, 25),
+                    (120, 15),
+                    (150, 8),
+                    (181, 4),
+                    (215, 1),
+                    (227, 0),
+                ],
+            ),
+            Self::More => (
+                259.,
+                &[
+                    (0, 133),
+                    (17, 105),
+                    (34, 84),
+                    (65, 55),
+                    (95, 35),
+                    (124, 21),
+                    (158, 10),
+                    (187, 4),
+                    (217, 1),
+                    (234, 0),
+                ],
+            ),
+            Self::Context => return (12. * (1. - ms / 105.).max(0.).powi(3)).round() as i32,
+        };
+        for pair in samples.windows(2) {
+            let [(t0, d0), (t1, d1)] = [pair[0], pair[1]];
+            if ms < t1 as f32 {
+                let t = (ms - t0 as f32) / (t1 - t0) as f32;
+                let distance = d0 as f32 * (1. - t) + d1 as f32 * t;
+                return (distance * height as f32 / reference).round().max(1.) as i32;
+            }
+        }
+        0
+    }
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -99,7 +197,11 @@ impl<'a> Menu<'a> {
             _ => 408,
         };
         let tall = matches!(style, Style::Sort | Style::View);
-        let pad = if tall || style == Style::New { 2 } else { 4 };
+        let pad = if tall || matches!(style, Style::New | Style::Folders) {
+            2
+        } else {
+            4
+        };
         let row_height = |row: &Row| {
             if tall || (style == Style::More && row.submenu) {
                 40
@@ -122,7 +224,6 @@ impl<'a> Menu<'a> {
             } else {
                 items.push(Item {
                     row,
-                    folder_icon: Default::default(),
                     rect: rect(px(pad), px(y), px(width - pad), px(y + row_height(row))),
                 });
                 y += row_height(row);
@@ -143,7 +244,6 @@ impl<'a> Menu<'a> {
                 if !row.title.is_empty() {
                     items.push(Item {
                         row,
-                        folder_icon: Default::default(),
                         rect: rect(px(x), px(top), px(x + cell), px(top + 59)),
                     });
                 }
@@ -157,18 +257,17 @@ impl<'a> Menu<'a> {
             page: items.len(),
             first: Cell::new(0),
             style,
-            renderer: std::cell::RefCell::new(
-                if matches!(style, Style::Context | Style::Folders) {
-                    None
-                } else {
-                    unsafe { crate::labels::Renderer::new().ok() }
-                },
-            ),
+            renderer: std::cell::RefCell::new(if style == Style::Context {
+                None
+            } else {
+                unsafe { crate::labels::Renderer::new().ok() }
+            }),
             wheel: Cell::new(0),
             items,
             strip,
             strip_first,
             slide: Cell::new(None),
+            hidden: Cell::new(0),
             lines,
             dpi,
             width: px(width),
@@ -199,9 +298,46 @@ impl<'a> Menu<'a> {
         self.hot.set(None);
     }
 
+    fn offsets(&self) -> (i32, i32) {
+        let hidden = self.hidden.get();
+        if self.slide.get().is_some_and(|slide| slide.upwards) {
+            (hidden, 0)
+        } else {
+            (0, hidden)
+        }
+    }
+
+    unsafe fn advance(&self, h: HWND) {
+        let Some(slide) = self.slide.get() else {
+            return;
+        };
+        let ms = slide.start.elapsed().as_secs_f32() * 1000.;
+        let hidden = self.style.displacement(ms, self.height);
+        if hidden == 0 {
+            self.slide.set(None);
+            let _ = KillTimer(Some(h), 2);
+        }
+        if self.hidden.replace(hidden) != hidden {
+            let _ = SetWindowPos(
+                h,
+                None,
+                slide.x,
+                slide.y + self.offsets().0,
+                self.width,
+                self.height - hidden,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
+            );
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+
     fn hit(&self, l: LPARAM) -> Option<usize> {
         let x = l.0 as i16 as i32;
         let y = (l.0 >> 16) as i16 as i32;
+        if !(0..self.height - self.hidden.get()).contains(&y) {
+            return None;
+        }
+        let y = y + self.offsets().1;
         self.visible().find(|&i| {
             let r = self.items[i - self.first.get()].rect;
             x >= r.left && x < r.right && y >= r.top && y < r.bottom
@@ -300,7 +436,7 @@ impl<'a> Menu<'a> {
                 0xf9f9f9, 0x191919, 0x595959, 0xe3e3e3, 0xeeeeee, 0xe7e7e7, 0x9e6400,
             )
         };
-        let command = !matches!(self.style, Style::Context | Style::Folders);
+        let command = self.style != Style::Context;
         let (bg, divider) = if command && self.dark {
             if self.style == Style::More {
                 (0x2e2e2e, 0x3f3f3f)
@@ -441,12 +577,7 @@ impl<'a> Menu<'a> {
                 } else {
                     fg
                 };
-                let image = if self.style == Style::Folders {
-                    item.folder_icon
-                        .get_or_init(|| crate::sidebar::small_icon(&row.id))
-                } else {
-                    &row.image
-                };
+                let image = &row.image;
                 let gutter = match self.style {
                     Style::View => 43,
                     Style::More if row.submenu => 14,
@@ -500,6 +631,7 @@ impl<'a> Menu<'a> {
                 }
                 if command {
                     let start = match self.style {
+                        Style::Folders => 15,
                         Style::View => 71,
                         Style::More if row.submenu => 40,
                         Style::More => 38,
@@ -568,16 +700,17 @@ impl<'a> Menu<'a> {
             SetDCBrushColor(dc, COLORREF(muted));
             FillRect(dc, &rect(w - px(5), top, w - px(3), top + thumb), brush);
         }
-        let offset = self.slide.get().map_or(0, |start| {
-            let t = (start.elapsed().as_secs_f32() / 0.105).min(1.);
-            (px(12) as f32 * (1. - t).powi(3)).round() as i32
-        });
-        let _ = BitBlt(dest, 0, 0, w, h - offset, Some(dc), 0, offset, SRCCOPY);
-        if offset > 0 {
-            let previous = SetDCBrushColor(dest, COLORREF(bg));
-            FillRect(dest, &rect(0, h - offset, w, h), brush);
-            SetDCBrushColor(dest, previous);
-        }
+        let _ = BitBlt(
+            dest,
+            0,
+            0,
+            w,
+            h - self.hidden.get(),
+            Some(dc),
+            0,
+            self.offsets().1,
+            SRCCOPY,
+        );
         SelectObject(dc, old_font);
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
@@ -597,17 +730,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     };
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_TIMER if w.0 == 2 => {
-            if menu
-                .slide
-                .get()
-                .is_none_or(|t| t.elapsed().as_millis() >= 105)
-            {
-                menu.slide.set(None);
-                KillTimer(Some(h), 2);
-            }
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        WM_TIMER if w.0 == 2 => menu.advance(h),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
@@ -629,7 +752,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let _ = InvalidateRect(Some(h), None, false);
             let x = l.0 as i16 as i32;
             let y = (l.0 >> 16) as i16 as i32;
-            if x < 0 || y < 0 || x >= menu.width || y >= menu.height {
+            if x < 0 || y < 0 || x >= menu.width || y >= menu.height - menu.hidden.get() {
                 menu.done.set(true);
             }
         }
@@ -680,7 +803,13 @@ impl Drop for Panel<'_> {
 }
 
 impl<'a> Panel<'a> {
-    unsafe fn open(owner: HWND, menu: Menu<'a>, x: i32, y: i32, animate: bool) -> Option<Self> {
+    unsafe fn open(
+        owner: HWND,
+        menu: Menu<'a>,
+        x: i32,
+        y: i32,
+        direction: Option<bool>,
+    ) -> Option<Self> {
         let menu = Box::new(menu);
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -712,8 +841,16 @@ impl<'a> Panel<'a> {
                 let _ = DeleteObject(region.into());
             }
         }
-        if animate && crate::animations_enabled() && SetTimer(Some(h), 2, 15, None) != 0 {
-            menu.slide.set(Some(Instant::now()));
+        if let Some(upwards) = direction {
+            if crate::animations_enabled() && SetTimer(Some(h), 2, 15, None) != 0 {
+                menu.slide.set(Some(Slide {
+                    start: Instant::now(),
+                    x,
+                    y,
+                    upwards,
+                }));
+                menu.advance(h);
+            }
         }
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(h);
@@ -783,7 +920,7 @@ impl<'a> Panel<'a> {
             menu.hot.set(Some(0));
             menu.keyboard.set(true);
         }
-        Self::open(self.h, menu, x, y, true)
+        Self::open(self.h, menu, x, y, Some(false))
     }
 
     fn choice(&self) -> Option<String> {
@@ -857,20 +994,25 @@ unsafe fn show_at(
         menu.page = menu
             .items
             .len()
-            .min(((room - px(8)) / px(32)).clamp(1, 16) as usize);
-        menu.height = px(if style == Style::New { 4 } else { 8 } + 32 * menu.page as i32);
-        if style == Style::Folders {
-            menu.width = px(268).min(work.right - work.left);
-        } else if let Some(renderer) = menu.renderer.borrow_mut().as_mut() {
+            .min(((room - px(4)) / px(32)).clamp(1, 16) as usize);
+        menu.height = px(4 + 32 * menu.page as i32);
+        if let Some(renderer) = menu.renderer.borrow_mut().as_mut() {
+            let padding = if style == Style::Folders {
+                menu.width = px(48);
+                px(30)
+            } else {
+                px(55)
+            };
             for row in rows {
                 if let Ok(width) = renderer.width(&row.title, px(14)) {
-                    menu.width = menu.width.max(width.ceil() as i32 + px(55));
+                    menu.width = menu.width.max(width.ceil() as i32 + padding);
                 }
             }
-            menu.width = menu.width.min(work.right - work.left);
         }
+        menu.width = menu.width.min(work.right - work.left);
+        let inset = px(if menu.page < menu.items.len() { 6 } else { 2 });
         for item in &mut menu.items {
-            item.rect.right = menu.width - px(6);
+            item.rect.right = menu.width - inset;
         }
     }
     let place = |p: i32, size: i32, low: i32, high: i32| {
@@ -903,13 +1045,27 @@ unsafe fn show_at(
             Style::Sort | Style::View => 11,
             Style::New => 11,
             Style::More => 7,
+            Style::Folders => 2,
             _ => 0,
         };
         place(screen.y + px(offset), menu.height, work.top, work.bottom)
     };
     // Keep focus in the originating Explorer control and route menu keys here.
     let focus = GetFocus();
-    let root = Panel::open(owner, menu, x, y, style != Style::Context)?;
+    let mut delay = 400u32;
+    let _ = SystemParametersInfoW(
+        SPI_GETMENUSHOWDELAY,
+        0,
+        Some(std::ptr::from_mut(&mut delay).cast()),
+        Default::default(),
+    );
+    let root = Panel::open(
+        owner,
+        menu,
+        x,
+        y,
+        (style != Style::Context).then_some(y < screen.y),
+    )?;
     let h = root.h;
     let mut stack = vec![root];
     let mut pending: Option<(usize, usize)> = None;
@@ -975,17 +1131,21 @@ unsafe fn show_at(
             ) && msg.hwnd == h
             {
                 let p = crate::pt(msg.lParam);
-                let (sx, sy) = (x + p.x, y + p.y);
+                let (sx, sy) = (x + p.x, y + stack[0].menu.offsets().0 + p.y);
                 let level = stack
                     .iter()
                     .rposition(|panel| {
                         (0..panel.menu.width).contains(&(sx - panel.x))
-                            && (0..panel.menu.height).contains(&(sy - panel.y))
+                            && (0..panel.menu.height - panel.menu.hidden.get())
+                                .contains(&(sy - panel.y - panel.menu.offsets().0))
                     })
                     .unwrap_or(0);
                 let panel = &stack[level];
                 msg.hwnd = panel.h;
-                msg.lParam = LPARAM((((sy - panel.y) << 16) | ((sx - panel.x) & 0xffff)) as isize);
+                msg.lParam = LPARAM(
+                    (((sy - panel.y - panel.menu.offsets().0) << 16) | ((sx - panel.x) & 0xffff))
+                        as isize,
+                );
                 let hit = panel.menu.hit(msg.lParam);
                 for other in stack.iter().filter(|q| q.h != msg.hwnd) {
                     other.menu.pressed.set(None);
@@ -1006,7 +1166,7 @@ unsafe fn show_at(
                         .map(|i| (level, i));
                     stack.truncate(level + 1);
                     if pending.is_some() {
-                        SetTimer(Some(h), 1, 160, None);
+                        SetTimer(Some(h), 1, delay, None);
                     }
                 }
             }

@@ -305,6 +305,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         };
                     }
                     if id.starts_with("folders:") || id.starts_with("ancestors:") {
+                        a.open_crumb = id.clone();
                         ClientToScreen(h, &mut p);
                         breadcrumb = Some((id, p, a.tab().crumbs.clone(), a.dark));
                     } else if id == "new" && !a.tab().can_create() {
@@ -320,9 +321,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             });
             // The popup runs a message loop. Release the App borrow before opening it.
             if let Some((id, p, crumbs, dark)) = breadcrumb {
-                if let Some(path) = menus::breadcrumb(h, p, &id, &crumbs, dark) {
-                    with(|a| a.go(path, 0));
-                }
+                let path = menus::breadcrumb(h, p, &id, &crumbs, dark);
+                with(|a| {
+                    a.open_crumb.clear();
+                    a.redraw_title();
+                    if let Some(path) = path {
+                        a.go(path, 0);
+                    }
+                });
             }
             if let Some((id, p, browser)) = command {
                 let result = commands::run(h, &browser, &id, p);
@@ -449,6 +455,7 @@ unsafe fn launch() -> Result<()> {
         side_visible: true,
         drag: false,
         pressed: String::new(),
+        open_crumb: String::new(),
         fades: Default::default(),
         activation: Fade::constant(0.),
         maximized: false,
@@ -659,6 +666,7 @@ struct App {
     side_visible: bool,
     drag: bool,
     pressed: String,
+    open_crumb: String,
     fades: std::collections::HashMap<String, Fade>,
     activation: Fade,
     maximized: bool,
@@ -703,7 +711,22 @@ impl Tab {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Transition {
+    Activation,
+    Toolbar,
+}
+
+impl Transition {
+    fn seconds(self) -> f32 {
+        match self {
+            Self::Activation => 0.267,
+            Self::Toolbar => 0.083,
+        }
+    }
+}
 struct Fade {
+    transition: Transition,
     start: std::time::Instant,
     from: f32,
     to: f32,
@@ -711,17 +734,22 @@ struct Fade {
 impl Fade {
     fn constant(value: f32) -> Self {
         Self {
+            transition: Transition::Activation,
             start: std::time::Instant::now(),
             from: value,
             to: value,
         }
     }
     fn finished(&self) -> bool {
-        self.from == self.to || self.start.elapsed().as_millis() >= 100
+        self.from == self.to || self.start.elapsed().as_secs_f32() >= self.transition.seconds()
     }
     fn value(&self) -> f32 {
-        let t = (self.start.elapsed().as_secs_f32() * 10.).min(1.);
-        self.from + (self.to - self.from) * t * t * (3. - 2. * t)
+        let t = (self.start.elapsed().as_secs_f32() / self.transition.seconds()).min(1.);
+        let progress = match self.transition {
+            Transition::Activation => t,
+            Transition::Toolbar => t * t * (3. - 2. * t),
+        };
+        self.from + (self.to - self.from) * progress
     }
 }
 unsafe fn animations_enabled() -> bool {
@@ -942,6 +970,7 @@ impl App {
             self.fades.insert(
                 id,
                 Fade {
+                    transition: Transition::Toolbar,
                     start: std::time::Instant::now(),
                     from,
                     to,

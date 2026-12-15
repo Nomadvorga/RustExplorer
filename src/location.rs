@@ -229,15 +229,28 @@ pub unsafe fn subfolders(path: &str) -> Vec<(String, String)> {
 pub fn crumbs(path: &str, title: &str) -> Vec<(String, String)> {
     let mut result = Vec::new();
     let mut target = path.to_owned();
+    let profile = std::env::var("USERPROFILE").ok();
     loop {
+        // Treat the profile as a display root only. Navigation and editing
+        // still use the real filesystem path, including its drive letter.
+        if profile
+            .as_ref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(target.trim_end_matches('\\')))
+        {
+            let label = item("shell:Profile")
+                .and_then(|i| name(&i, SIGDN_NORMALDISPLAY))
+                .unwrap_or_else(|| {
+                    Path::new(&target)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            result.push((label, target));
+            break;
+        }
         let label = if result.is_empty() && !title.is_empty() {
             title.to_owned()
-        } else if std::env::var("USERPROFILE").is_ok_and(|p| p.eq_ignore_ascii_case(&target)) {
-            Path::new(&target)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
         } else if target.eq_ignore_ascii_case("::{679F85CB-0220-4080-B29B-5540CC05AAB6}") {
             "Быстрый доступ".into()
         } else if target.to_ascii_lowercase().starts_with("search-ms:") {

@@ -2,7 +2,7 @@
 
 Файловый менеджер для Windows 11 на Rust. Интерфейс использует Win32, DirectWrite и Direct2D. За представление файлов и часть операций отвечает Windows Shell.
 
-[Скачать последнюю сборку для Windows x64](https://github.com/Nomadvorga/RustExplorer/releases/latest/download/RustExplorer.exe) · [История изменений](CHANGELOG.md)
+[Скачать последнюю сборку для Windows x64](https://github.com/Nomadvorga/RustExplorer/releases/latest/download/RustExplorer.exe) · [История изменений](CHANGELOG.md) · [Замеры анимаций](docs/motion.md)
 
 ## Возможности
 
