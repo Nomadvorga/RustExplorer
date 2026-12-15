@@ -54,7 +54,8 @@ fn alias(text: &str) -> Option<&'static str> {
         "recycle bin" | "корзина" => Some("RecycleBinFolder"),
         "control panel" | "панель управления" => Some("ControlPanelFolder"),
         "libraries" | "библиотеки" => Some("Libraries"),
-        "home" | "главная" | "быстрый доступ" | "quick access" => {
+        "home" | "главная" => Some(crate::HOME),
+        "быстрый доступ" | "quick access" => {
             Some("::{679F85CB-0220-4080-B29B-5540CC05AAB6}")
         }
         "~" | "profile" | "профиль" => Some("Profile"),

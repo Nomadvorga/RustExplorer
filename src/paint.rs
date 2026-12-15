@@ -87,7 +87,7 @@ unsafe fn make_font(size: i32, glyph: bool, bold: bool, quality: FONT_QUALITY) -
         },
     )
 }
-unsafe fn fill(dc: HDC, r: RECT, c: u32, radius: i32) {
+pub(super) unsafe fn fill(dc: HDC, r: RECT, c: u32, radius: i32) {
     let b = CreateSolidBrush(COLORREF(c));
     if radius > 0 {
         let old = SelectObject(dc, b.into());
@@ -236,11 +236,7 @@ impl App {
                 break;
             }
             let active = i == self.index;
-            let width = if i + 1 == self.tabs.len() {
-                (tw as f32 * fraction("tabopen")) as i32
-            } else {
-                tw
-            };
+            let width = tw;
             let r = self.header_rect(x, 8, width, 32);
             self.hits.push((r, format!("#{i}")));
             if active || inside(r, self.mouse) {

@@ -23,7 +23,6 @@ const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 const PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 const LINUX: &str = "::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
-const MODERN_HOME: &str = "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
 
 #[derive(Default)]
 pub struct Icon(pub HICON);
@@ -257,7 +256,7 @@ impl Sidebar {
             ..Default::default()
         };
         let _ = SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON, &mut stock);
-        let mut rows = vec![Row::place(MODERN_HOME, "Главная")];
+        let mut rows = vec![Row::place(crate::HOME, "Главная")];
         let gallery = Row::place(GALLERY, "Галерея");
         if !gallery.icon.0.is_invalid() {
             rows.push(gallery);
@@ -782,7 +781,8 @@ fn path_key(path: &str) -> String {
         "shell:mycomputerfolder" => PC.to_lowercase(),
         "shell:recyclebinfolder" => "::{645ff040-5081-101b-9f08-00aa002f954e}".into(),
         "shell:networkplacesfolder" => NETWORK.to_lowercase(),
-        "shell:homefolder" | "shell:quick access" => HOME.to_lowercase(),
+        "shell:homefolder" => crate::HOME.to_lowercase(),
+        "shell:quick access" => HOME.to_lowercase(),
         _ => key
             .strip_prefix("shell:::")
             .map(|id| format!("::{id}"))

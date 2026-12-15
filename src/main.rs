@@ -169,7 +169,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 a.fade_toolbar(p);
                 if hit != a.hit(a.mouse)
                     && !hit.is_empty()
-                    && fraction("tabopen") == 1.
                     && hit != "search"
                     && !(a.header_y(89)..a.header_y(135)).contains(&p.y)
                 {
@@ -505,6 +504,7 @@ unsafe fn launch() -> Result<()> {
         OleUninitialize();
     });
     SetTimer(Some(h), 4, 20, None);
+    let _filters = filters::observe(h);
     ShowWindow(h, SW_SHOW);
     UpdateWindow(h);
     let mut m = MSG::default();
@@ -600,6 +600,7 @@ fn main() {
 mod browser;
 mod commands;
 mod context;
+mod filters;
 mod find;
 mod focus;
 use focus::FocusArea;
@@ -622,7 +623,7 @@ use windows::{
     },
 };
 const PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-const HOME: &str = "::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
+const HOME: &str = "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
 const SYNC_ACTIVATION: u32 = WM_APP + 43;
 struct Tab {
     view: Browser,
@@ -1040,7 +1041,6 @@ impl App {
             };
         if !self.tabs.is_empty() {
             self.tab().view.show(false);
-            animate(self.h, "tabopen".into());
         }
         self.index = self.tabs.len();
         self.tabs.push(Tab {
