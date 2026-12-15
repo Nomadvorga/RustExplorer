@@ -1,0 +1,1044 @@
+use std::{cell::Cell, mem::size_of, time::Instant};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+};
+
+#[derive(Default)]
+pub struct Row {
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    pub hint: String,
+    pub submenu: bool,
+    pub image: crate::sidebar::Icon,
+    pub children: Vec<Row>,
+    pub checked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Context,
+    Folders,
+    New,
+    Sort,
+    View,
+    More,
+}
+
+struct Item<'a> {
+    row: &'a Row,
+    rect: RECT,
+    folder_icon: std::cell::OnceCell<crate::sidebar::Icon>,
+}
+
+// The window borrows this state only for the duration of show. Win32 can
+// re-enter the window procedure, so callbacks share immutable layout data.
+struct Menu<'a> {
+    items: Vec<Item<'a>>,
+    strip: usize,
+    strip_first: bool,
+    slide: Cell<Option<Instant>>,
+    lines: Vec<i32>,
+    dpi: i32,
+    width: i32,
+    height: i32,
+    dark: bool,
+    hot: Cell<Option<usize>>,
+    keyboard: Cell<bool>,
+    accent: u32,
+    pressed: Cell<Option<usize>>,
+    chosen: Cell<Option<usize>>,
+    done: Cell<bool>,
+    style: Style,
+    renderer: std::cell::RefCell<Option<crate::labels::Renderer>>,
+    first: Cell<usize>,
+    page: usize,
+    wheel: Cell<i32>,
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+impl<'a> Menu<'a> {
+    fn layout(
+        rows: &'a [Row],
+        bottom: &'a [Row],
+        dark: bool,
+        dpi: i32,
+        available_below: i32,
+        style: Style,
+    ) -> Self {
+        let px = |v: i32| (v * dpi + 48) / 96;
+        let width = match style {
+            Style::New => 207,
+            Style::Sort => 195,
+            Style::View => 212,
+            Style::More => {
+                if rows
+                    .iter()
+                    .any(|r| matches!(r.id.as_str(), "pin" | "unpin"))
+                {
+                    304
+                } else {
+                    196
+                }
+            }
+            _ if bottom.is_empty() => 375,
+            _ => 408,
+        };
+        let tall = matches!(style, Style::Sort | Style::View);
+        let pad = if tall || style == Style::New { 2 } else { 4 };
+        let row_height = |row: &Row| {
+            if tall || (style == Style::More && row.submenu) {
+                40
+            } else {
+                32
+            }
+        };
+        let mut items = Vec::new();
+        let mut lines = Vec::new();
+        let body_height: i32 = rows
+            .iter()
+            .map(|row| if row.title.is_empty() { 9 } else { 32 })
+            .sum();
+        let strip_first = !bottom.is_empty() && px(body_height + 68) <= available_below;
+        let mut y = if strip_first { 64 } else { pad };
+        for row in rows {
+            if row.title.is_empty() {
+                lines.push(px(y + if tall { 1 } else { 4 }));
+                y += if tall { 3 } else { 9 };
+            } else {
+                items.push(Item {
+                    row,
+                    folder_icon: Default::default(),
+                    rect: rect(px(pad), px(y), px(width - pad), px(y + row_height(row))),
+                });
+                y += row_height(row);
+                if style == Style::More && row.submenu {
+                    lines.push(px(y - 4));
+                    y += 1;
+                }
+            }
+        }
+        let strip = items.len();
+        if !bottom.is_empty() {
+            lines.push(px(if strip_first { 59 } else { y + 4 }));
+            let top = if strip_first { 0 } else { y + 5 };
+            let n = bottom.len() as i32;
+            let cell = ((width - 8) / n).min(66);
+            let mut x = 1;
+            for row in bottom {
+                if !row.title.is_empty() {
+                    items.push(Item {
+                        row,
+                        folder_icon: Default::default(),
+                        rect: rect(px(x), px(top), px(x + cell), px(top + 59)),
+                    });
+                }
+                x += cell;
+            }
+            if !strip_first {
+                y += 60;
+            }
+        }
+        Self {
+            page: items.len(),
+            first: Cell::new(0),
+            style,
+            renderer: std::cell::RefCell::new(
+                if matches!(style, Style::Context | Style::Folders) {
+                    None
+                } else {
+                    unsafe { crate::labels::Renderer::new().ok() }
+                },
+            ),
+            wheel: Cell::new(0),
+            items,
+            strip,
+            strip_first,
+            slide: Cell::new(None),
+            lines,
+            dpi,
+            width: px(width),
+            height: px(y + pad),
+            dark,
+            hot: Cell::new(None),
+            keyboard: Cell::new(false),
+            accent: crate::with(|a| a.accent).unwrap_or(if dark { 0xffc24c } else { 0x9e6400 }),
+            pressed: Cell::new(None),
+            chosen: Cell::new(None),
+            done: Cell::new(false),
+        }
+    }
+
+    fn visible(&self) -> std::ops::Range<usize> {
+        let start = self.first.get();
+        start..start + self.page
+    }
+
+    fn scroll(&self, delta: i32) {
+        self.first.set(
+            self.first
+                .get()
+                .saturating_add_signed(delta as isize)
+                .min(self.items.len() - self.page),
+        );
+        self.pressed.set(None);
+        self.hot.set(None);
+    }
+
+    fn hit(&self, l: LPARAM) -> Option<usize> {
+        let x = l.0 as i16 as i32;
+        let y = (l.0 >> 16) as i16 as i32;
+        self.visible().find(|&i| {
+            let r = self.items[i - self.first.get()].rect;
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        })
+    }
+
+    fn key(&self, key: VIRTUAL_KEY) {
+        let n = self.items.len();
+        let current = self.hot.get();
+        let next = match key {
+            VK_PRIOR if self.page < n => current
+                .unwrap_or(self.first.get())
+                .saturating_sub(self.page),
+            VK_NEXT if self.page < n => {
+                (current.unwrap_or(self.first.get()) + self.page).min(n - 1)
+            }
+            VK_ESCAPE | VK_MENU | VK_F10 => {
+                self.done.set(true);
+                return;
+            }
+            VK_RETURN | VK_SPACE => {
+                if current.is_some() {
+                    self.chosen.set(current);
+                    self.done.set(true);
+                }
+                return;
+            }
+            VK_HOME => {
+                if self.strip_first {
+                    self.strip
+                } else {
+                    0
+                }
+            }
+            VK_END => {
+                if self.strip_first {
+                    self.strip.saturating_sub(1)
+                } else {
+                    n - 1
+                }
+            }
+            VK_TAB | VK_DOWN => {
+                current.map_or(if self.strip_first { self.strip } else { 0 }, |i| {
+                    if key == VK_DOWN && i >= self.strip {
+                        0
+                    } else {
+                        (i + 1) % n
+                    }
+                })
+            }
+            VK_UP => current.map_or(
+                if self.strip_first {
+                    self.strip.saturating_sub(1)
+                } else {
+                    n - 1
+                },
+                |i| i.min(self.strip).checked_sub(1).unwrap_or(n - 1),
+            ),
+            VK_LEFT | VK_RIGHT => {
+                let Some(i) = current else { return };
+                if i < self.strip {
+                    if key == VK_RIGHT && self.items[i].row.submenu {
+                        self.chosen.set(current);
+                        self.done.set(true);
+                    } else if key == VK_LEFT {
+                        self.done.set(true);
+                    }
+                    return;
+                }
+                let count = n - self.strip;
+                self.strip + (i - self.strip + if key == VK_RIGHT { 1 } else { count - 1 }) % count
+            }
+            _ => return,
+        };
+        if next < self.first.get() {
+            self.first.set(next);
+        } else if next >= self.first.get() + self.page {
+            self.first.set(next + 1 - self.page);
+        }
+        self.hot.set(Some(next));
+        self.keyboard.set(true);
+    }
+
+    unsafe fn paint(&self, dest: HDC) {
+        let (w, h) = (self.width, self.height);
+        let px = |v: i32| (v * self.dpi + 48) / 96;
+        let dc = CreateCompatibleDC(Some(dest));
+        let bitmap = CreateCompatibleBitmap(dest, w, h);
+        let old_bitmap = SelectObject(dc, bitmap.into());
+        let (bg, fg, muted, divider, hover, down, accent) = if self.dark {
+            (
+                0x2b2b2b, 0xffffff, 0xc8c8c8, 0x414141, 0x393939, 0x343434, 0xffd660,
+            )
+        } else {
+            (
+                0xf9f9f9, 0x191919, 0x595959, 0xe3e3e3, 0xeeeeee, 0xe7e7e7, 0x9e6400,
+            )
+        };
+        let command = !matches!(self.style, Style::Context | Style::Folders);
+        let (bg, divider) = if command && self.dark {
+            if self.style == Style::More {
+                (0x2e2e2e, 0x3f3f3f)
+            } else {
+                (0x2c2c2c, 0x3d3d3d)
+            }
+        } else {
+            (bg, divider)
+        };
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let old_brush = SelectObject(dc, brush.into());
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc, COLORREF(bg));
+        FillRect(dc, &rect(0, 0, w, h), brush);
+        SetDCBrushColor(dc, COLORREF(divider));
+        for &y in &self.lines {
+            let inset = if command { 0 } else { px(4) };
+            FillRect(dc, &rect(inset, y, w - inset, y + px(1)), brush);
+        }
+        let font = |size, glyph| {
+            CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                if glyph {
+                    w!("Segoe Fluent Icons")
+                } else {
+                    w!("Segoe UI")
+                },
+            )
+        };
+        let title = font(14, false);
+        let small = font(12, false);
+        let icon = font(16, true);
+        let action = font(16, true);
+        let arrow = font(10, true);
+        let old_font = SelectObject(dc, title.into());
+        SetBkMode(dc, TRANSPARENT);
+        let mut buf = Vec::with_capacity(64);
+        let mut text = |s: &str, f: HFONT, color, mut r: RECT, align| {
+            if s.is_empty() {
+                return;
+            }
+            buf.clear();
+            buf.extend(s.encode_utf16());
+            SelectObject(dc, f.into());
+            SetTextColor(dc, COLORREF(color));
+            DrawTextW(
+                dc,
+                &mut buf,
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
+            );
+        };
+        let mut labels = Vec::new();
+        let mut icons = Vec::new();
+        for i in self.visible() {
+            let item = &self.items[i];
+            let row = item.row;
+            let r = self.items[i - self.first.get()].rect;
+            if self.hot.get() == Some(i) && self.keyboard.get() && command {
+                let inset = if self.style == Style::More { 3 } else { 0 };
+                let outset = if self.style == Style::More { px(3) } else { 0 };
+                for (n, c) in [
+                    (0, fg),
+                    (2, if self.dark { 0x0d0d0d } else { 0xffffff }),
+                    (3, bg),
+                ] {
+                    SetDCBrushColor(dc, COLORREF(c));
+                    let x = px(inset + n);
+                    let y = px(n) - outset;
+                    let d = px(12 - 2 * n);
+                    let _ = RoundRect(dc, x, r.top + y, w - x + 1, r.bottom - y + 1, d, d);
+                }
+            } else if self.hot.get() == Some(i) {
+                SetDCBrushColor(
+                    dc,
+                    COLORREF(if self.pressed.get() == Some(i) {
+                        down
+                    } else {
+                        hover
+                    }),
+                );
+                let _ = RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, px(8), px(8));
+            }
+            if i >= self.strip {
+                if i > self.strip {
+                    SetDCBrushColor(dc, COLORREF(divider));
+                    FillRect(
+                        dc,
+                        &rect(r.left, r.top + px(12), r.left + 1, r.bottom - px(11)),
+                        brush,
+                    );
+                }
+                text(
+                    &row.icon,
+                    action,
+                    fg,
+                    RECT {
+                        bottom: r.top + px(35),
+                        ..r
+                    },
+                    DT_CENTER,
+                );
+                text(
+                    &row.title,
+                    small,
+                    fg,
+                    RECT {
+                        top: r.top + px(30),
+                        bottom: r.bottom - px(3),
+                        ..r
+                    },
+                    DT_CENTER,
+                );
+            } else {
+                let col = |x, end| rect(x, r.top, end, r.bottom);
+                let hint = w - px(83);
+                let edge = w - px(if row.submenu {
+                    34
+                } else if self.style == Style::More {
+                    6
+                } else {
+                    12
+                });
+                let color = if row.submenu || row.id == "open" {
+                    accent
+                } else {
+                    fg
+                };
+                let image = if self.style == Style::Folders {
+                    item.folder_icon
+                        .get_or_init(|| crate::sidebar::small_icon(&row.id))
+                } else {
+                    &row.image
+                };
+                let gutter = match self.style {
+                    Style::View => 43,
+                    Style::More if row.submenu => 14,
+                    Style::More => 12,
+                    _ => 15,
+                };
+                let mid = (r.top + r.bottom) / 2
+                    - if self.style == Style::More && row.submenu {
+                        px(4)
+                    } else {
+                        0
+                    };
+                if row.checked {
+                    SetDCBrushColor(dc, COLORREF(muted));
+                    let _ = Ellipse(dc, px(18), mid - px(2), px(24), mid + px(4));
+                }
+                let bounds = rect(px(gutter), mid - px(8), px(gutter + 16), mid + px(8));
+                if let Some(symbol) = command
+                    .then(|| {
+                        crate::labels::CommandIcon::flyout(
+                            &row.id,
+                            &row.icon,
+                            bounds,
+                            self.dark,
+                            self.accent,
+                        )
+                    })
+                    .flatten()
+                {
+                    icons.push(symbol);
+                } else if image.0.is_invalid() {
+                    text(
+                        &row.icon,
+                        icon,
+                        color,
+                        col(px(gutter), px(gutter + 23)),
+                        DT_LEFT,
+                    );
+                } else {
+                    let _ = DrawIconEx(
+                        dc,
+                        px(gutter),
+                        (r.top + r.bottom) / 2 - px(8),
+                        image.0,
+                        px(16),
+                        px(16),
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+                if command {
+                    let start = match self.style {
+                        Style::View => 71,
+                        Style::More if row.submenu => 40,
+                        Style::More => 38,
+                        _ => 43,
+                    };
+                    let offset = px(if self.style == Style::More {
+                        if row.submenu {
+                            6
+                        } else {
+                            2
+                        }
+                    } else {
+                        1
+                    });
+                    labels.push(crate::labels::Label::new(
+                        rect(px(start), r.top - offset, edge, r.bottom - offset),
+                        &row.title,
+                        fg,
+                        px(14),
+                        false,
+                    ));
+                } else {
+                    text(
+                        &row.title,
+                        title,
+                        fg,
+                        col(
+                            px(43),
+                            if row.hint.is_empty() {
+                                edge
+                            } else {
+                                hint - px(6)
+                            },
+                        ),
+                        DT_LEFT,
+                    );
+                }
+                text(&row.hint, small, muted, col(hint, edge), DT_LEFT);
+                if row.submenu {
+                    text(
+                        "\u{e76c}",
+                        arrow,
+                        muted,
+                        col(w - px(27), w - px(6)),
+                        DT_LEFT,
+                    );
+                }
+            }
+        }
+        if !labels.is_empty() {
+            crate::labels::draw(
+                &mut self.renderer.borrow_mut(),
+                dc,
+                rect(0, 0, w, h),
+                &labels,
+                &icons,
+            );
+        }
+        if self.page < self.items.len() {
+            let track = h - px(8);
+            let thumb = (track as i64 * self.page as i64 / self.items.len() as i64)
+                .max(px(12) as i64) as i32;
+            let top = px(4)
+                + ((track - thumb) as i64 * self.first.get() as i64
+                    / (self.items.len() - self.page) as i64) as i32;
+            SetDCBrushColor(dc, COLORREF(muted));
+            FillRect(dc, &rect(w - px(5), top, w - px(3), top + thumb), brush);
+        }
+        let offset = self.slide.get().map_or(0, |start| {
+            let t = (start.elapsed().as_secs_f32() / 0.105).min(1.);
+            (px(12) as f32 * (1. - t).powi(3)).round() as i32
+        });
+        let _ = BitBlt(dest, 0, 0, w, h - offset, Some(dc), 0, offset, SRCCOPY);
+        if offset > 0 {
+            let previous = SetDCBrushColor(dest, COLORREF(bg));
+            FillRect(dest, &rect(0, h - offset, w, h), brush);
+            SetDCBrushColor(dest, previous);
+        }
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_bitmap);
+        for f in [title, small, icon, action, arrow] {
+            let _ = DeleteObject(f.into());
+        }
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+    }
+}
+
+unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Menu<'_>;
+    let Some(menu) = ptr.as_ref() else {
+        return DefWindowProcW(h, msg, w, l);
+    };
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_TIMER if w.0 == 2 => {
+            if menu
+                .slide
+                .get()
+                .is_none_or(|t| t.elapsed().as_millis() >= 105)
+            {
+                menu.slide.set(None);
+                KillTimer(Some(h), 2);
+            }
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            menu.paint(dc);
+            let _ = EndPaint(h, &ps);
+        }
+        WM_MOUSEMOVE => {
+            let hit = menu.hit(l);
+            let keyboard = menu.keyboard.replace(false);
+            if menu.hot.replace(hit) != hit || keyboard {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            menu.keyboard.set(false);
+            let hit = menu.hit(l);
+            menu.hot.set(hit);
+            menu.pressed.set(hit);
+            let _ = InvalidateRect(Some(h), None, false);
+            let x = l.0 as i16 as i32;
+            let y = (l.0 >> 16) as i16 as i32;
+            if x < 0 || y < 0 || x >= menu.width || y >= menu.height {
+                menu.done.set(true);
+            }
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            if let Some(i) = menu.pressed.take() {
+                if menu.hit(l) == Some(i) {
+                    menu.chosen.set(Some(i));
+                    menu.done.set(true);
+                }
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_ACTIVATEAPP if w.0 != 0 => return DefWindowProcW(h, msg, w, l),
+        WM_ACTIVATEAPP | WM_CANCELMODE | WM_CAPTURECHANGED | WM_CLOSE | WM_DESTROY
+        | WM_DPICHANGED | WM_MBUTTONDOWN => {
+            // A synchronous cancellation can arrive inside GetMessageW.
+            if !menu.done.replace(true) {
+                let _ = PostMessageW(None, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+        _ => return DefWindowProcW(h, msg, w, l),
+    }
+    LRESULT(0)
+}
+
+// Keep the callback's pointer stable even when moving a submenu into an Option.
+struct Panel<'a> {
+    h: HWND,
+    menu: Box<Menu<'a>>,
+    x: i32,
+    y: i32,
+}
+
+impl Drop for Panel<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if GetWindowLongPtrW(self.h, GWLP_USERDATA) == std::ptr::from_ref(&*self.menu) as isize
+            {
+                SetWindowLongPtrW(self.h, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.h);
+            }
+        }
+    }
+}
+
+impl<'a> Panel<'a> {
+    unsafe fn open(owner: HWND, menu: Menu<'a>, x: i32, y: i32, animate: bool) -> Option<Self> {
+        let menu = Box::new(menu);
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("RustExplorer.ActionPopup"),
+            w!(""),
+            WS_POPUP,
+            x,
+            y,
+            menu.width,
+            menu.height,
+            Some(owner),
+            None,
+            Some(HINSTANCE(GetModuleHandleW(None).ok()?.0)),
+            None,
+        )
+        .ok()?;
+        SetWindowLongPtrW(h, GWLP_USERDATA, std::ptr::from_ref(&*menu) as isize);
+        let attr =
+            |key, value: i32| DwmSetWindowAttribute(h, key, (&value as *const i32).cast(), 4);
+        let _ = attr(DWMWA_USE_IMMERSIVE_DARK_MODE, menu.dark as i32);
+        let _ = attr(
+            DWMWA_BORDER_COLOR,
+            if menu.dark { 0x464646 } else { 0xdcdcdc },
+        );
+        if attr(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0).is_err() {
+            let d = 16 * menu.dpi / 96;
+            let region = CreateRoundRectRgn(0, 0, menu.width + 1, menu.height + 1, d, d);
+            if SetWindowRgn(h, Some(region), false) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
+        if animate && crate::animations_enabled() && SetTimer(Some(h), 2, 15, None) != 0 {
+            menu.slide.set(Some(Instant::now()));
+        }
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(h);
+        Some(Self { h, menu, x, y })
+    }
+
+    unsafe fn submenu(&self, index: usize, work: RECT, keyboard: bool) -> Option<Self> {
+        let item = &self.menu.items[index];
+        let rows = &item.row.children;
+        if rows.is_empty() {
+            return None;
+        }
+        let style = match item.row.id.as_str() {
+            "view" => Style::View,
+            "group" | "extra" | "show" => Style::Sort,
+            _ => Style::Context,
+        };
+        let mut menu = Menu::layout(rows, &[], self.menu.dark, self.menu.dpi, i32::MAX, style);
+        if menu.items.is_empty() {
+            return None;
+        }
+        let px = |v: i32| (v * menu.dpi + 48) / 96;
+        let inset = px(4);
+        let dc = GetDC(Some(self.h));
+        if !dc.is_invalid() {
+            let font = crate::paint::font(px(14), false, false);
+            let old = SelectObject(dc, font.into());
+            for row in rows {
+                let mut size = SIZE::default();
+                let title = row.title.encode_utf16().collect::<Vec<_>>();
+                if GetTextExtentPoint32W(dc, &title, &mut size).as_bool() {
+                    let tail = if !row.hint.is_empty() {
+                        89
+                    } else if row.submenu {
+                        34
+                    } else {
+                        12
+                    };
+                    menu.width = menu.width.max(px(43) + size.cx + px(tail + 4));
+                }
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+            ReleaseDC(Some(self.h), dc);
+        }
+        let right = self.x + self.menu.width - inset;
+        let space_right = work.right - right;
+        let space_left = self.x + inset - work.left;
+        menu.width = menu.width.min(
+            space_left
+                .max(space_right)
+                .max(px(180))
+                .min(work.right - work.left),
+        );
+        for item in &mut menu.items {
+            item.rect.right = menu.width - inset;
+        }
+        let x = if menu.width <= space_right || space_right >= space_left {
+            right
+        } else {
+            self.x - menu.width + inset
+        };
+        let x = x.clamp(work.left, (work.right - menu.width).max(work.left));
+        let y = (self.y + self.menu.items[index - self.menu.first.get()].rect.top - inset)
+            .clamp(work.top, (work.bottom - menu.height).max(work.top));
+        if keyboard {
+            menu.hot.set(Some(0));
+            menu.keyboard.set(true);
+        }
+        Self::open(self.h, menu, x, y, true)
+    }
+
+    fn choice(&self) -> Option<String> {
+        self.menu
+            .chosen
+            .get()
+            .map(|i| self.menu.items[i].row.id.clone())
+    }
+}
+
+/// Call on the owner's UI thread with a screen-space anchor.
+pub unsafe fn show(
+    owner: HWND,
+    screen: POINT,
+    rows: &[Row],
+    bottom: &[Row],
+    dark: bool,
+) -> Option<String> {
+    show_at(owner, screen, rows, bottom, dark, Style::Context)
+}
+
+pub unsafe fn folders(owner: HWND, screen: POINT, rows: &[Row], dark: bool) -> Option<String> {
+    show_at(owner, screen, rows, &[], dark, Style::Folders)
+}
+
+pub unsafe fn toolbar(
+    owner: HWND,
+    screen: POINT,
+    rows: &[Row],
+    dark: bool,
+    style: Style,
+) -> Option<String> {
+    show_at(owner, screen, rows, &[], dark, style)
+}
+
+unsafe fn show_at(
+    owner: HWND,
+    screen: POINT,
+    rows: &[Row],
+    bottom: &[Row],
+    dark: bool,
+    style: Style,
+) -> Option<String> {
+    let monitor = MonitorFromPoint(screen, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+    let (mut dpi, mut dy) = (0, 0);
+    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy).is_err() {
+        dpi = GetDpiForWindow(owner);
+    }
+    let mut menu = Menu::layout(
+        rows,
+        bottom,
+        dark,
+        dpi.max(96) as i32,
+        info.rcWork.bottom - screen.y,
+        style,
+    );
+    if menu.items.is_empty() {
+        return None;
+    }
+    let work = info.rcWork;
+    if matches!(style, Style::Folders | Style::New) {
+        let px = |v: i32| (v * menu.dpi + 48) / 96;
+        let room = (work.bottom - screen.y).max(screen.y - work.top - px(32));
+        menu.page = menu
+            .items
+            .len()
+            .min(((room - px(8)) / px(32)).clamp(1, 16) as usize);
+        menu.height = px(if style == Style::New { 4 } else { 8 } + 32 * menu.page as i32);
+        if style == Style::Folders {
+            menu.width = px(268).min(work.right - work.left);
+        } else if let Some(renderer) = menu.renderer.borrow_mut().as_mut() {
+            for row in rows {
+                if let Ok(width) = renderer.width(&row.title, px(14)) {
+                    menu.width = menu.width.max(width.ceil() as i32 + px(55));
+                }
+            }
+            menu.width = menu.width.min(work.right - work.left);
+        }
+        for item in &mut menu.items {
+            item.rect.right = menu.width - px(6);
+        }
+    }
+    let place = |p: i32, size: i32, low: i32, high: i32| {
+        let start = if p + size > high { p - size } else { p };
+        start.clamp(low, (high - size).max(low))
+    };
+    let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
+    let class = w!("RustExplorer.ActionPopup");
+    RegisterClassW(&WNDCLASSW {
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(window),
+        hInstance: instance,
+        hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+        lpszClassName: class,
+        ..Default::default()
+    });
+    let px = |v: i32| (v * menu.dpi + 48) / 96;
+    let x = match style {
+        Style::New => screen.x - px(3),
+        Style::Sort => screen.x + px(61) - menu.width / 2,
+        Style::View => screen.x + px(62) - menu.width / 2,
+        Style::More => screen.x + px(45) - menu.width,
+        _ => place(screen.x, menu.width, work.left, work.right),
+    }
+    .clamp(work.left, (work.right - menu.width).max(work.left));
+    let y = if style != Style::Context && screen.y + menu.height > work.bottom {
+        (screen.y - (menu.dpi * 32 + 48) / 96 - menu.height).max(work.top)
+    } else {
+        let offset = match style {
+            Style::Sort | Style::View => 11,
+            Style::New => 11,
+            Style::More => 7,
+            _ => 0,
+        };
+        place(screen.y + px(offset), menu.height, work.top, work.bottom)
+    };
+    // Keep focus in the originating Explorer control and route menu keys here.
+    let focus = GetFocus();
+    let root = Panel::open(owner, menu, x, y, style != Style::Context)?;
+    let h = root.h;
+    let mut stack = vec![root];
+    let mut pending: Option<(usize, usize)> = None;
+    let mut choice = None;
+    SetCapture(h);
+    let mut msg = MSG::default();
+    while GetCapture() == h && GetFocus() == focus {
+        match GetMessageW(&mut msg, None, 0, 0).0 {
+            -1 => break,
+            0 => {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            _ => {}
+        }
+        if stack.iter().any(|p| p.menu.done.get()) || GetFocus() != focus {
+            break;
+        }
+        if msg.hwnd == h && msg.message == WM_TIMER && msg.wParam.0 == 1 {
+            KillTimer(Some(h), 1);
+            if let Some((level, index)) = pending.take() {
+                if stack.len() == level + 1 && stack[level].menu.hot.get() == Some(index) {
+                    if let Some(panel) = stack[level].submenu(index, work, false) {
+                        stack.push(panel);
+                    }
+                }
+            }
+            continue;
+        }
+        let current = stack.last().unwrap();
+        let menu = &current.menu;
+        if menu.page < menu.items.len() && msg.message == WM_MOUSEWHEEL {
+            let delta = menu.wheel.get() + (msg.wParam.0 >> 16) as i16 as i32;
+            menu.wheel.set(delta % 120);
+            if delta.abs() >= 120 {
+                let mut lines = 3u32;
+                let _ = SystemParametersInfoW(
+                    SPI_GETWHEELSCROLLLINES,
+                    0,
+                    Some(std::ptr::from_mut(&mut lines).cast()),
+                    Default::default(),
+                );
+                menu.scroll(-(delta / 120) * lines.min(menu.page as u32) as i32);
+                let _ = InvalidateRect(Some(current.h), None, false);
+            }
+            continue;
+        }
+        if msg.message == WM_KEYDOWN {
+            KillTimer(Some(h), 1);
+            pending = None;
+            let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+            if stack.len() > 1 && matches!(key, VK_ESCAPE | VK_LEFT) {
+                stack.pop();
+                continue;
+            }
+            menu.key(key);
+            let _ = InvalidateRect(Some(current.h), None, false);
+        } else {
+            // Capture stays with the parent, including while crossing onto the child.
+            if matches!(
+                msg.message,
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            ) && msg.hwnd == h
+            {
+                let p = crate::pt(msg.lParam);
+                let (sx, sy) = (x + p.x, y + p.y);
+                let level = stack
+                    .iter()
+                    .rposition(|panel| {
+                        (0..panel.menu.width).contains(&(sx - panel.x))
+                            && (0..panel.menu.height).contains(&(sy - panel.y))
+                    })
+                    .unwrap_or(0);
+                let panel = &stack[level];
+                msg.hwnd = panel.h;
+                msg.lParam = LPARAM((((sy - panel.y) << 16) | ((sx - panel.x) & 0xffff)) as isize);
+                let hit = panel.menu.hit(msg.lParam);
+                for other in stack.iter().filter(|q| q.h != msg.hwnd) {
+                    other.menu.pressed.set(None);
+                }
+                if msg.message == WM_MOUSEMOVE && hit.is_none() && level + 1 < stack.len() {
+                    continue;
+                }
+                if hit != panel.menu.hot.get()
+                    || msg.message == WM_LBUTTONDOWN
+                    || msg.message == WM_RBUTTONDOWN
+                {
+                    KillTimer(Some(h), 1);
+                    pending = hit
+                        .filter(|&i| {
+                            msg.message == WM_MOUSEMOVE
+                                && !panel.menu.items[i].row.children.is_empty()
+                        })
+                        .map(|i| (level, i));
+                    stack.truncate(level + 1);
+                    if pending.is_some() {
+                        SetTimer(Some(h), 1, 160, None);
+                    }
+                }
+            }
+            if msg.message == WM_SYSKEYDOWN {
+                stack[0].menu.done.set(true);
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if let Some(level) = stack.iter().position(|panel| panel.menu.done.get()) {
+            let panel = &stack[level];
+            let menu = &panel.menu;
+            let Some(index) = menu.chosen.get() else {
+                break;
+            };
+            if menu.items[index].row.children.is_empty() {
+                choice = panel.choice();
+                break;
+            }
+            KillTimer(Some(h), 1);
+            pending = None;
+            menu.done.set(false);
+            menu.chosen.set(None);
+            if let Some(child) = panel.submenu(index, work, msg.message == WM_KEYDOWN) {
+                stack.truncate(level + 1);
+                stack.push(child);
+            }
+        }
+    }
+    if GetCapture() == h {
+        let _ = ReleaseCapture();
+    }
+    while stack.pop().is_some() {}
+    choice
+}
