@@ -4,11 +4,11 @@ use windows::{
     Win32::{System::Com::CoTaskMemFree, UI::Shell::*},
 };
 
-fn item(path: &str) -> Option<IShellItem> {
+pub(crate) fn item(path: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None).ok() }
 }
 
-fn name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+pub(crate) fn name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     unsafe {
         let ptr = item.GetDisplayName(kind).ok()?;
         let result = ptr.to_string().ok();

@@ -54,6 +54,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_CONTEXTMENU if w.0 == h.0 as usize && menus::address(h, pt(l)) => return zero,
         WM_ERASEBKGND => return LRESULT(1),
+        WM_GETOBJECT => {
+            if let Some(result) = home::accessibility::get_object(h, w, l) {
+                return result;
+            }
+        }
+        WM_MOVE => {
+            // Moving a window need not repaint it, but UIA bounds are in screen pixels.
+            home::accessibility::refresh(h);
+        }
         WM_PAINT => {
             if with(|a| {
                 let mut ps = PAINTSTRUCT::default();
@@ -63,6 +72,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             })
             .is_some()
             {
+                // UIA notifications can reenter; painting must release App first.
+                home::accessibility::refresh(h);
                 return zero;
             }
         }
@@ -108,9 +119,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             with(|a| a.activate(GetActiveWindow() == h));
             return zero;
         }
+        home::READY => {
+            with(|a| {
+                a.library.receive();
+                if a.on_home() {
+                    a.redraw();
+                }
+            });
+            return zero;
+        }
         WM_TIMER => {
             with(|a| {
-                if w.0 == 7 {
+                if w.0 == 8 {
+                    a.home_frame();
+                } else if w.0 == 7 {
                     if a.activation.finished() {
                         KillTimer(Some(h), 7);
                     }
@@ -145,7 +167,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_MOUSEMOVE => {
             with(|a| {
                 let p = pt(l);
-                if a.side.drag_scroll(p) {
+                if (a.on_home() && a.tabs[a.index].home.drag(p)) || a.side.drag_scroll(p) {
                     a.redraw();
                     return;
                 }
@@ -169,6 +191,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 a.fade_toolbar(p);
                 if hit != a.hit(a.mouse)
                     && !hit.is_empty()
+                    && !hit.starts_with("home:")
                     && hit != "search"
                     && !(a.header_y(89)..a.header_y(135)).contains(&p.y)
                 {
@@ -214,6 +237,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     a.side.wheel((w.0 >> 16) as i16 as i32);
                     a.redraw();
                     true
+                } else if a.on_home() && inside(a.body(), p) {
+                    a.wheel_home((w.0 >> 16) as i16 as i32);
+                    true
                 } else {
                     false
                 }
@@ -236,11 +262,28 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             });
             return LRESULT(1);
         }
-        WM_LBUTTONDOWN => {
+        WM_RBUTTONUP => {
+            let p = pt(l);
+            if let Some(Some(id)) = with(|a| (a.on_home() && inside(a.body(), p)).then(|| a.hit(p)))
+            {
+                home::menu(h, p, &id);
+                return zero;
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             with(|a| {
                 let p = pt(l);
                 a.end_edit();
                 a.hide_tip();
+                if a.home_press(p) {
+                    a.pressed = "scroll".into();
+                    return;
+                }
+                if msg == WM_LBUTTONDBLCLK && a.on_home() && inside(a.body(), p) {
+                    let id = a.hit(p);
+                    a.home_open(&id, false);
+                    return;
+                }
                 if a.side_visible && p.x < a.px(a.side_width - 2) && a.side.begin_scroll(p) {
                     a.pressed = "scroll".into();
                     SetCapture(h);
@@ -260,18 +303,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             with(|a| {
                 a.drag = false;
                 a.side.end_scroll();
+                if a.on_home() {
+                    a.tabs[a.index].home.release();
+                }
                 a.pressed.clear();
             });
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let mut breadcrumb = None;
             let mut command = None;
+            let mut home_menu = None;
             with(|a| {
                 let mut p = pt(l);
                 let id = a.hit(p);
                 let pressed = std::mem::take(&mut a.pressed);
                 ReleaseCapture();
                 a.side.end_scroll();
+                if a.on_home() {
+                    a.tabs[a.index].home.release();
+                }
                 if pressed == "scroll" {
                     a.redraw();
                     return;
@@ -280,7 +330,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     return;
                 }
                 if msg == WM_MBUTTONUP {
-                    if let Some(i) = id.strip_prefix('#').and_then(|s| s.parse().ok()) {
+                    if a.on_home() && id.starts_with("home:item:") {
+                        a.home_open(&id, true);
+                    } else if let Some(i) = id.strip_prefix('#').and_then(|s| s.parse().ok()) {
                         a.close(i);
                     } else if let Some(path) = id.strip_prefix('@') {
                         a.add(path.into());
@@ -299,17 +351,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 } else if id == pressed {
                     if let Some((r, _)) = a.hits.iter().find(|(_, v)| *v == id) {
                         p = POINT {
-                            x: r.left,
+                            x: if id == "filter" {
+                                (r.left + r.right) / 2
+                            } else {
+                                r.left
+                            },
                             y: r.bottom,
                         };
                     }
-                    if id.starts_with("folders:") || id.starts_with("ancestors:") {
+                    if a.on_home() && (id == "filter" || id.starts_with("home:more:")) {
+                        home_menu = Some((p, id));
+                    } else if a.on_home() && id.starts_with("home:") {
+                        a.home_action(&id);
+                    } else if id.starts_with("folders:") || id.starts_with("ancestors:") {
                         a.open_crumb = id.clone();
                         ClientToScreen(h, &mut p);
                         breadcrumb = Some((id, p, a.tab().crumbs.clone(), a.dark));
                     } else if id == "new" && !a.tab().can_create() {
                         return;
-                    } else if matches!(id.as_str(), "new" | "sort" | "view" | "more") {
+                    } else if matches!(id.as_str(), "new" | "sort" | "view" | "more" | "rename") {
                         ClientToScreen(h, &mut p);
                         command = Some((id, p, a.tab().view.inner.clone()));
                     } else {
@@ -319,6 +379,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
             });
             // The popup runs a message loop. Release the App borrow before opening it.
+            if let Some((p, id)) = home_menu {
+                home::menu(h, p, &id);
+            }
             if let Some((id, p, crumbs, dark)) = breadcrumb {
                 let path = menus::breadcrumb(h, p, &id, &crumbs, dark);
                 with(|a| {
@@ -346,6 +409,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return zero;
         }
         WM_CLOSE => {
+            home::accessibility::retire();
             if with(|a| {
                 for t in a.tabs.drain(..) {
                     t.view.destroy();
@@ -378,6 +442,7 @@ unsafe fn launch() -> Result<()> {
     let icon = LoadIconW(Some(instance), PCWSTR(1 as _))?;
     let class = w!("RustExplorerFrame");
     RegisterClassW(&WNDCLASSW {
+        style: CS_DBLCLKS,
         hInstance: instance,
         hIcon: icon,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -437,6 +502,7 @@ unsafe fn launch() -> Result<()> {
         index: 0,
         closed: vec![],
         side: sidebar::Sidebar::default(),
+        library: Default::default(),
         preview: preview::Preview::new(),
         panel: 0,
         scale: 1.,
@@ -516,6 +582,9 @@ unsafe fn launch() -> Result<()> {
         if m.message == WM_APP + 41 && m.hwnd == h {
             if let Ok(snapshot) = snapshots.try_recv() {
                 with(|a| {
+                    if a.on_home() {
+                        a.library.request(h, a.scale);
+                    }
                     if a.side.refresh(snapshot) {
                         a.redraw();
                     }
@@ -539,7 +608,8 @@ unsafe fn launch() -> Result<()> {
             let mut pos = pt(m.lParam);
             ScreenToClient(h, &mut pos);
             if with(|a| {
-                inside(a.body(), pos) && a.tab().view.zoom((m.wParam.0 >> 16) as i16).is_ok()
+                inside(a.body(), pos)
+                    && (a.on_home() || a.tab().view.zoom((m.wParam.0 >> 16) as i16).is_ok())
             }) == Some(true)
             {
                 continue;
@@ -551,7 +621,7 @@ unsafe fn launch() -> Result<()> {
             with(|a| {
                 if a.focus_area != FocusArea::Files {
                     a.focus_area = FocusArea::Files;
-                    if GetFocus() == h {
+                    if GetFocus() == h && !a.on_home() {
                         a.tab().view.focus();
                     }
                     a.redraw();
@@ -560,6 +630,28 @@ unsafe fn launch() -> Result<()> {
         }
         if menus::route(&m) {
             continue;
+        }
+        if m.message == WM_KEYDOWN
+            && m.wParam.0 == VK_F2.0 as usize
+            && !down(VK_CONTROL)
+            && !down(VK_MENU)
+        {
+            let rename = with(|a| {
+                (a.on_home() && a.editing == 0 && a.focus_area == FocusArea::Files)
+                    .then(|| (a.h, a.tab().view.inner.clone()))
+            })
+            .flatten();
+            if let Some((owner, browser)) = rename {
+                let result = commands::run(owner, &browser, "rename", POINT::default());
+                with(|a| {
+                    if let Err(error) = result {
+                        a.error(&error.to_string());
+                    }
+                    a.tick();
+                    a.redraw();
+                });
+                continue;
+            }
         }
         // Read selection after the Shell has dispatched the input. Coalesce key repeats
         // and multiple clicks without waiting for the periodic folder refresh.
@@ -603,6 +695,7 @@ mod context;
 mod filters;
 mod find;
 mod focus;
+mod home;
 use focus::FocusArea;
 mod labels;
 mod location;
@@ -626,6 +719,7 @@ const PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const HOME: &str = "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
 const SYNC_ACTIVATION: u32 = WM_APP + 43;
 struct Tab {
+    home: home::Page,
     view: Browser,
     path: String,
     title: String,
@@ -640,6 +734,7 @@ struct Tab {
     results: Option<find::Search>,
 }
 struct App {
+    library: home::Library,
     h: HWND,
     edit: HWND,
     font: HFONT,
@@ -687,7 +782,7 @@ fn mouse_command(msg: u32, w: WPARAM, l: LPARAM) -> usize {
 impl Tab {
     fn can_create(&self) -> bool {
         // Wait for the Shell to resolve aliases and commit the destination.
-        self.pending.is_none() && !self.path.eq_ignore_ascii_case(PC)
+        self.pending.is_none() && !self.path.eq_ignore_ascii_case(PC) && !self.is_home()
     }
 
     fn commit(&mut self, path: String, dir: i32) {
@@ -1013,6 +1108,9 @@ impl App {
         self.redraw();
     }
     unsafe fn add(&mut self, path: String) -> Result<()> {
+        if self.tabs.is_empty() && path.eq_ignore_ascii_case(HOME) {
+            self.side_width = 194;
+        }
         let view = Browser::new(self.h, self.body())?;
         let mut dest = path;
         let search_parts = location::search_parts(&dest);
@@ -1044,6 +1142,7 @@ impl App {
         }
         self.index = self.tabs.len();
         self.tabs.push(Tab {
+            home: Default::default(),
             view,
             path: dest,
             title,
@@ -1058,8 +1157,10 @@ impl App {
             results,
         });
         if self.tabs.len() == 1 {
-            self.tab().view.show(true);
-            self.tab().view.focus();
+            self.tab().present(self.h);
+            if self.on_home() {
+                self.library.request(self.h, self.scale);
+            }
         } else {
             self.switch(self.index);
         }
@@ -1069,6 +1170,9 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
+        if self.index != i {
+            home::accessibility::retire();
+        }
         self.focus_area = FocusArea::Files;
         self.end_edit();
         if self.index != i {
@@ -1076,8 +1180,10 @@ impl App {
         }
         self.index = i;
         self.tab().view.resize(self.body());
-        self.tab().view.show(true);
-        self.tab().view.focus();
+        self.tab().present(self.h);
+        if self.on_home() {
+            self.library.request(self.h, self.scale);
+        }
         self.tick();
         self.caption();
         self.redraw();
@@ -1091,6 +1197,9 @@ impl App {
     unsafe fn close(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
+        }
+        if i == self.index {
+            home::accessibility::retire();
         }
         if self.tabs.len() == 1 {
             PostMessageW(Some(self.h), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1128,7 +1237,19 @@ impl App {
                     }
                 }
                 let dir = t.pending.take().unwrap_or(0);
+                let was_home = t.is_home();
                 t.commit(p, dir);
+                if t.is_home() || was_home {
+                    // Navigation can finish after focus has moved to the editor or chrome.
+                    if self.editing == 0 && self.focus_area.in_view() {
+                        t.present(self.h);
+                    } else {
+                        t.view.show(!t.is_home());
+                    }
+                }
+                if t.is_home() {
+                    self.library.request(self.h, self.scale);
+                }
                 t.query.clear();
                 t.title = n;
                 t.crumbs = location::crumbs(&t.path, &t.title);
@@ -1137,6 +1258,9 @@ impl App {
             }
         }
         let counts = t.view.counts();
+        if t.is_home() {
+            t.sync_selection();
+        }
         let selection = (counts.1 > 0)
             .then(|| {
                 t.view
@@ -1206,6 +1330,7 @@ impl App {
         if p == t.path && dir != 2 {
             return;
         }
+        home::accessibility::retire();
         if dir == 0 {
             t.queued.clear();
         }
@@ -1263,7 +1388,9 @@ impl App {
             t.pending = Some(dir);
         }
         self.focus_area = FocusArea::Files;
-        t.view.focus();
+        if !t.is_home() {
+            t.view.focus();
+        }
         self.caption();
         self.redraw();
     }
@@ -1332,7 +1459,7 @@ impl App {
         let value = String::from_utf16_lossy(&buf[..n as usize]);
         let kind = self.editing;
         self.end_edit();
-        self.tab().view.focus();
+        self.tab().present(self.h);
         if kind == 2 {
             let t = &mut self.tabs[self.index];
             if t.query.is_empty() {
@@ -1404,6 +1531,14 @@ impl App {
                 }
             }
             "pc" => self.go(PC.into(), 0),
+            "refresh" if self.on_home() => {
+                self.tab()
+                    .view
+                    .inner
+                    .GetCurrentView::<IShellView>()
+                    .and_then(|v| v.Refresh());
+                self.library.request(self.h, self.scale);
+            }
             "clear" => self.go(self.tab().scope.clone(), 0),
             "refresh" if self.tab().results.is_some() => self.go(self.tab().path.clone(), 2),
             "navigation" => {
@@ -1460,7 +1595,7 @@ impl App {
             let shift = down(VK_SHIFT);
             let alt = down(VK_MENU);
             if !ctrl && !alt {
-                if k == VK_F6 {
+                if k == VK_F6 || (k == VK_TAB && self.editing == 0 && self.on_home()) {
                     self.cycle_focus(shift, m);
                     return true;
                 }
@@ -1476,11 +1611,19 @@ impl App {
                     }
                     VK_ESCAPE if self.editing == 1 || m.hwnd == self.edit => {
                         self.end_edit();
-                        self.tab().view.focus();
+                        self.tab().present(self.h);
                         return true;
                     }
                     _ => {}
                 }
+            }
+            if !alt
+                && self.editing == 0
+                && self.focus_area == FocusArea::Files
+                && self.on_home()
+                && self.home_key(k, ctrl, shift)
+            {
+                return true;
             }
             let id = match (ctrl, alt, k) {
                 (true, _, VK_T) if shift => "restore",

@@ -19,7 +19,7 @@ impl App {
     unsafe fn focus_area(&mut self, area: FocusArea) {
         self.end_edit();
         self.focus_area = area;
-        if area.in_view() {
+        if area.in_view() && !self.on_home() {
             self.tab().view.focus();
         } else {
             if area == FocusArea::Tree {
@@ -41,7 +41,8 @@ impl App {
         let next = loop {
             index = (index + step) % areas.len();
             match areas[index] {
-                Header if !self.details_mode => continue,
+                Header if !self.details_mode || self.on_home() => continue,
+                Status if self.on_home() => continue,
                 Tree if !self.side_visible => continue,
                 area => break area,
             }

@@ -7,9 +7,22 @@ pub struct CommandIcon<'a> {
     rect: RECT,
     ink: u32,
     accent: u32,
+    active: bool,
+    toolbar: bool,
 }
 
 impl<'a> CommandIcon<'a> {
+    pub fn radio(rect: RECT, ink: u32) -> Self {
+        Self {
+            id: "radio",
+            glyph: "\u{e91f}",
+            rect,
+            ink,
+            accent: ink,
+            active: false,
+            toolbar: false,
+        }
+    }
     pub fn flyout(
         id: &'a str,
         glyph: &'a str,
@@ -17,18 +30,64 @@ impl<'a> CommandIcon<'a> {
         dark: bool,
         accent: u32,
     ) -> Option<Self> {
+        // Context menus retain Shell dispatch IDs; only normalize their artwork.
+        let id = match id {
+            "shell100" => "cut",
+            "shell101" => "copy",
+            "shell102" => "rename",
+            "shell103" => "share",
+            "shell104" => "delete",
+            "shell3" if glyph == "\u{e72d}" => "share",
+            "shell5" if glyph == "\u{e734}" => "favorite",
+            "shell6" if glyph == "\u{f012}" => "zip",
+            "shell7" if glyph == "\u{e71b}" => "copypath",
+            "shell8" if glyph == "\u{e90f}" => "properties",
+            "shell0" if glyph == "\u{e8a9}" => "view",
+            "shell1" if glyph == "\u{e8cb}" => "sort",
+            _ => id,
+        };
+        // QueryContextMenu uses numeric positions instead of the deferred IDs.
+        // Restrict glyph aliases to context IDs so view-mode and app glyphs keep
+        // their own artwork. Real Shell images take precedence in the caller.
+        let context = id.parse::<u32>().is_ok()
+            || id.starts_with("shell")
+            || matches!(id, "app:newtab" | "app:newwindow");
+        let id = if context {
+            match glyph {
+                "\u{e8c6}" => "cut",
+                "\u{e8c8}" => "copy",
+                "\u{e8ac}" => "rename",
+                "\u{e72d}" => "share",
+                "\u{e74d}" => "delete",
+                "\u{e718}" => "pin",
+                "\u{e77a}" => "unpin",
+                "\u{e71b}" => "copypath",
+                "\u{e90f}" => "properties",
+                "\u{f012}" => "zip",
+                "\u{e8f1}" => "newtab",
+                "\u{e8a7}" => "newwindow",
+                "\u{e8cb}" => "sort",
+                _ => id,
+            }
+        } else if id == "more" && glyph == "\u{e8a7}" {
+            "context:more"
+        } else {
+            id
+        };
         match id {
             "mode:0" | "mode:1" | "mode:2" | "mode:3" | "mode:4" | "mode:5" | "mode:6"
             | "mode:7" | "view" | "panel" | "preview" | "selectall" | "deselect" | "invert"
-            | "favorite" | "pin" | "unpin" | "copypath" | "zip" | "options" | "properties" => {
-                Some(Self {
-                    id,
-                    glyph,
-                    rect,
-                    ink: if dark { 0xdfdfe0 } else { 0x292929 },
-                    accent,
-                })
-            }
+            | "favorite" | "pin" | "unpin" | "copypath" | "zip" | "options" | "properties"
+            | "cut" | "copy" | "paste" | "rename" | "share" | "delete" | "sort" | "newtab"
+            | "newwindow" | "context:more" => Some(Self {
+                id,
+                glyph,
+                rect,
+                ink: if dark { 0xdfdfe0 } else { 0x292929 },
+                accent,
+                active: false,
+                toolbar: false,
+            }),
             _ => None,
         }
     }
@@ -52,6 +111,8 @@ impl<'a> CommandIcon<'a> {
             rect: app.header_rect(x - 8, 105, 16, 16),
             ink: color(if app.dark { 0xdfdfe0 } else { 0x292929 }),
             accent: color(app.accent),
+            active: id == "filter" && app.on_home() && app.tab().home.filter_index() != 0,
+            toolbar: true,
         }
     }
 
@@ -90,7 +151,7 @@ impl<'a> CommandIcon<'a> {
                 radiusX: radius,
                 radiusY: radius,
             };
-            if self.id == "more" {
+            if matches!(self.id, "more" | "radio") {
                 r.target.FillEllipse(&shape, &r.brush);
             } else {
                 r.target.DrawEllipse(&shape, &r.brush, scale, None);
@@ -117,6 +178,7 @@ impl<'a> CommandIcon<'a> {
         };
         r.color(self.ink);
         match self.id {
+            "radio" => circle(7.5, 7.5, 2.5),
             "new" => {
                 circle(8., 7., 7.);
                 r.color(self.accent);
@@ -217,7 +279,7 @@ impl<'a> CommandIcon<'a> {
                 ]);
             }
             "delete" => {
-                line(1., 2., 14., 2.);
+                line(0., 2., 14., 2.);
                 path(&[
                     (5.5, 2.),
                     (6., 0.5),
@@ -227,17 +289,57 @@ impl<'a> CommandIcon<'a> {
                     (9.5, 2.),
                 ]);
                 path(&[
-                    (2., 2.),
-                    (3.3, 13.5),
-                    (4., 14.6),
-                    (5., 15.),
-                    (10., 15.),
-                    (11., 14.6),
-                    (11.7, 13.5),
-                    (13., 2.),
+                    (1., 2.),
+                    (2.3, 13.5),
+                    (3., 14.6),
+                    (4., 15.),
+                    (11., 15.),
+                    (12., 14.6),
+                    (12.7, 13.5),
+                    (14., 2.),
                 ]);
                 for x in [6., 9.] {
                     line(x, 6., x, 11.);
+                }
+            }
+            "filter" => {
+                let outline = [
+                    (1., 1.),
+                    (14., 1.),
+                    (15., 2.),
+                    (15., 3.),
+                    (9., 9.),
+                    (9., 15.),
+                    (6., 13.),
+                    (6., 9.),
+                    (0., 3.),
+                    (0., 2.),
+                    (1., 1.),
+                ];
+                if self.active {
+                    r.color(self.accent);
+                    let fill = || -> Result<()> {
+                        let geometry = r.target.GetFactory()?.CreatePathGeometry()?;
+                        let sink = geometry.Open()?;
+                        sink.BeginFigure(
+                            point(outline[0].0, outline[0].1),
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
+                        let points: Vec<_> = outline[1..outline.len() - 1]
+                            .iter()
+                            .map(|&(x, y)| point(x, y))
+                            .collect();
+                        sink.AddLines(&points);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink.Close()?;
+                        r.target.FillGeometry(&geometry, &r.brush, None);
+                        Ok(())
+                    };
+                    if fill().is_err() {
+                        path(&outline);
+                    }
+                } else {
+                    path(&outline);
                 }
             }
             "sort" => {
@@ -325,8 +427,8 @@ impl<'a> CommandIcon<'a> {
                 ]);
             }
             "pin" | "unpin" => {
-                line(0., 15., 5., 10.);
                 r.color(self.accent);
+                line(0., 15., 5., 10.);
                 path(&[
                     (1., 7.),
                     (6., 6.),
@@ -413,21 +515,58 @@ impl<'a> CommandIcon<'a> {
                 r.color(self.accent);
                 circle(7.5, 7.5, 2.5);
             }
+            "newtab" => {
+                frame(3., 1., 14., 12., 1.5);
+                path(&[(1., 4.), (1., 13.), (2., 14.), (11., 14.)]);
+                r.color(self.accent);
+                path(&[(7., 5.), (11., 5.), (11., 9.)]);
+                line(6., 10., 11., 5.);
+            }
+            "newwindow" | "context:more" => {
+                path(&[
+                    (6., 1.),
+                    (2., 1.),
+                    (1., 2.),
+                    (1., 13.),
+                    (2., 14.),
+                    (13., 14.),
+                    (14., 13.),
+                    (14., 9.),
+                ]);
+                if self.id == "context:more" {
+                    path(&[(1., 8.), (5., 8.), (7., 10.), (7., 14.)]);
+                }
+                r.color(self.accent);
+                path(&[(9., 1.), (14., 1.), (14., 6.)]);
+                line(7., 8., 14., 1.);
+            }
+            "view" if self.toolbar => {
+                for y in [2., 9.] {
+                    frame(0., y, 5., y + 4., 2.);
+                    line(8., y + 1., 15., y + 1.);
+                }
+            }
             "view" | "mode:5" => {
                 for y in [3., 6., 9., 12.] {
                     line(0., y, 15., y);
                 }
             }
             "panel" | "preview" => {
-                let edge = if self.id == "preview" { 9. } else { 10. };
+                let native_panel = self.toolbar && self.id == "panel";
+                let edge = if self.id == "preview" || native_panel {
+                    9.
+                } else {
+                    10.
+                };
+                let left = if native_panel { 0. } else { 1. };
                 path(&[
                     (edge, 2.),
-                    (3., 2.),
-                    (1.6, 2.6),
-                    (1., 4.),
-                    (1., 11.),
-                    (1.6, 12.4),
-                    (3., 13.),
+                    (left + 2., 2.),
+                    (left + 0.6, 2.6),
+                    (left, 4.),
+                    (left, 11.),
+                    (left + 0.6, 12.4),
+                    (left + 2., 13.),
                     (edge, 13.),
                 ]);
                 if self.id == "preview" {
@@ -452,8 +591,8 @@ impl<'a> CommandIcon<'a> {
                 }
             }
             "more" => {
-                for x in [1., 7.5, 14.] {
-                    circle(x, 8.5, 1.55);
+                for x in [1.5, 7.5, 13.5] {
+                    circle(x, 8., 1.5);
                 }
             }
             _ => unreachable!(),

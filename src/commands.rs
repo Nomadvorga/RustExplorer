@@ -2,7 +2,8 @@ use crate::popup::{self, Row, Style};
 use windows::{
     core::{s, w, Error, Interface, Result, PCSTR},
     Win32::{
-        Foundation::{E_INVALIDARG, HWND, POINT, PROPERTYKEY},
+        Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, POINT, PROPERTYKEY},
+        Graphics::Gdi::ScreenToClient,
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
         UI::{
@@ -50,6 +51,21 @@ unsafe fn current_folder(view: &IFolderView2) -> Result<IShellItem> {
     let item = SHCreateItemFromIDList(pidl);
     CoTaskMemFree(Some(pidl.cast()));
     item
+}
+
+unsafe fn is_home(view: &IFolderView2) -> Result<bool> {
+    Ok(
+        crate::location::name(&current_folder(view)?, SIGDN_DESKTOPABSOLUTEPARSING)
+            .is_some_and(|path| path.eq_ignore_ascii_case(crate::HOME)),
+    )
+}
+
+/// Home supplies a visible name editor over the painted item.
+pub(crate) unsafe fn rename(parent: HWND, view: &IFolderView2) -> Result<()> {
+    if !is_home(view)? {
+        return view.DoRename();
+    }
+    crate::home::rename(parent, view)
 }
 
 unsafe fn create(parent: HWND, view: &IFolderView2, directory: bool) -> Result<()> {
@@ -218,12 +234,15 @@ const MODES: [(&str, &str, FOLDERVIEWMODE, i32); 8] = [
 ];
 
 unsafe fn view_rows(view: &IFolderView2) -> Result<Vec<Row>> {
+    let home = is_home(view)?;
     let mut mode = FOLDERVIEWMODE::default();
     let mut size = 0;
-    view.GetViewModeAndIconSize(&mut mode, &mut size)?;
+    if !home {
+        view.GetViewModeAndIconSize(&mut mode, &mut size)?;
+    }
     let (panel, nav) = crate::with(|a| (a.panel, a.side_visible)).unwrap_or((0, true));
     let mut rows = Vec::new();
-    for (i, &(title, icon, layout, _)) in MODES.iter().enumerate() {
+    for (i, &(title, icon, layout, _)) in MODES.iter().enumerate().filter(|_| !home) {
         let checked = mode == layout
             && match i {
                 0 => size > 96,
@@ -236,9 +255,15 @@ unsafe fn view_rows(view: &IFolderView2) -> Result<Vec<Row>> {
             ..entry(&format!("mode:{i}"), title, icon)
         });
     }
-    let checks = view.GetCurrentFolderFlags()? & FWF_CHECKSELECT.0 as u32 != 0;
+    if !rows.is_empty() {
+        rows.push(Row::default());
+    }
+    let mut show = vec![option("navigation", "Область навигации", nav)];
+    if !home {
+        let checks = view.GetCurrentFolderFlags()? & FWF_CHECKSELECT.0 as u32 != 0;
+        show.push(option("checks", "Флажки элементов", checks));
+    }
     rows.extend([
-        Row::default(),
         Row {
             checked: panel == 1,
             ..entry("panel", "Область сведений", "\u{e8a1}")
@@ -248,19 +273,13 @@ unsafe fn view_rows(view: &IFolderView2) -> Result<Vec<Row>> {
             ..entry("preview", "Область просмотра", "\u{e8a0}")
         },
         Row::default(),
-        branch(
-            "show",
-            "Показать",
-            vec![
-                option("navigation", "Область навигации", nav),
-                option("checks", "Флажки элементов", checks),
-            ],
-        ),
+        branch("show", "Показать", show),
     ]);
     Ok(rows)
 }
 
 unsafe fn more_rows(view: &IFolderView2) -> Result<Vec<Row>> {
+    let home = is_home(view)?;
     let (compact, pinned) =
         crate::with(|a| (a.width < 864, a.side.is_pinned(&a.tab().path))).unwrap_or_default();
     let mut rows = Vec::new();
@@ -270,19 +289,22 @@ unsafe fn more_rows(view: &IFolderView2) -> Result<Vec<Row>> {
             ..branch("view", "Просмотреть", view_rows(view)?)
         });
     }
+    if home && crate::with(|a| !a.hits.iter().any(|(_, id)| id == "filter")).unwrap_or(false) {
+        rows.push(entry("filter", "Фильтр", "\u{e71c}"));
+    }
     if view.ItemCount(SVGIO_SELECTION)? > 0 {
         rows.push(entry("zip", "Сжать в ZIP-файл", "\u{f012}"));
         if crate::with(|a| a.can_share).unwrap_or(false) {
             rows.push(entry("favorite", "Добавить в избранное", "\u{e734}"));
         }
         rows.push(entry("copypath", "Скопировать путь", "\u{e71b}"));
-    } else if pinned {
+    } else if pinned && !home {
         rows.push(entry(
             "unpin",
             "Открепить от панели быстрого доступа",
             "\u{e77a}",
         ));
-    } else {
+    } else if !home {
         rows.push(entry(
             "pin",
             "Закрепить на панели быстрого доступа",
@@ -310,6 +332,13 @@ pub unsafe fn run(
 ) -> Result<()> {
     let shell: IShellView = browser.GetCurrentView()?;
     let view: IFolderView2 = shell.cast()?;
+    let home = is_home(&view)?;
+    if home && action == "sort" {
+        return Err(Error::new(
+            E_NOTIMPL,
+            "Сортировка недоступна на главной странице.",
+        ));
+    }
     let selected;
     let action = if matches!(action, "new" | "more" | "view" | "sort") {
         let dark = crate::with(|a| a.dark).unwrap_or_else(|| crate::dark());
@@ -338,6 +367,18 @@ pub unsafe fn run(
     } else {
         action
     };
+    if home && action == "filter" {
+        let mut anchor = point;
+        ScreenToClient(parent, &mut anchor);
+        crate::home::menu(parent, anchor, "filter");
+        return Ok(());
+    }
+    if home && (action.starts_with("mode:") || matches!(action, "checks" | "details" | "icons")) {
+        return Err(Error::new(
+            E_NOTIMPL,
+            "Этот параметр вида недоступен на главной странице.",
+        ));
+    }
     if action == "options" {
         std::process::Command::new("control.exe")
             .arg("folders")
@@ -353,9 +394,19 @@ pub unsafe fn run(
     }
     match action {
         "mkdir" | "text" => create(parent, &view, action == "mkdir"),
-        "rename" => view.DoRename(),
+        "rename" => rename(parent, &view),
         "refresh" => shell.Refresh(),
         "selectall" | "invert" | "deselect" => {
+            if crate::with(|a| {
+                if !a.on_home() {
+                    return false;
+                }
+                a.home_selection_command(action);
+                true
+            }) == Some(true)
+            {
+                return Ok(());
+            }
             if action == "deselect" {
                 return view.SelectItem(-1, SVSI_DESELECTOTHERS.0 as u32);
             }

@@ -509,7 +509,7 @@ impl Sidebar {
             )
         };
         let ui = font(12, w!("Segoe UI"), CLEARTYPE_QUALITY);
-        let symbols = font(12, w!("Segoe Fluent Icons"), ANTIALIASED_QUALITY);
+        let symbols = font(11, w!("Segoe Fluent Icons"), ANTIALIASED_QUALITY);
         let pin_font = font(11, w!("Segoe Fluent Icons"), ANTIALIASED_QUALITY);
         let fill = |a: RECT, c, radius| {
             SetDCBrushColor(dc, c);
@@ -669,7 +669,8 @@ impl Sidebar {
                 let pin = RECT {
                     left: rect.right - px(18),
                     right: rect.right + px(2),
-                    ..rect
+                    top: rect.top + px(1),
+                    bottom: rect.bottom + px(1),
                 };
                 glyph(pin, 0xe841);
                 glyph(pin, 0xe718);

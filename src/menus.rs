@@ -1,7 +1,7 @@
 use super::*;
 use windows::Win32::System::{Com::IDataObject, DataExchange::*, Memory::*};
 
-unsafe fn copy_text(owner: HWND, path: &str) -> Result<()> {
+pub(crate) unsafe fn copy_text(owner: HWND, path: &str) -> Result<()> {
     let text: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let data = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
     let ptr = GlobalLock(data).cast::<u16>();
@@ -152,6 +152,54 @@ pub unsafe fn route(m: &MSG) -> bool {
     }
     if down(VK_SHIFT) && !keyboard {
         return false;
+    }
+    if keyboard {
+        let home = with(|a| {
+            if a.editing != 0 || !a.on_home() || a.focus_area != FocusArea::Files || m.hwnd != a.h {
+                return None;
+            }
+            let item = a
+                .tab()
+                .view
+                .inner
+                .GetCurrentView::<IFolderView2>()
+                .and_then(|view| view.GetSelection(false))
+                .and_then(|items| items.GetItemAt(0))
+                .ok();
+            let path = item.as_ref().and_then(|item| {
+                location::name(item, SIGDN_FILESYSPATH)
+                    .or_else(|| location::name(item, SIGDN_DESKTOPABSOLUTEPARSING))
+            });
+            let id = path
+                .and_then(|path| {
+                    a.library
+                        .entries
+                        .iter()
+                        .position(|e| e.path.eq_ignore_ascii_case(&path))
+                })
+                .map(|i| format!("home:item:{i}"))
+                .unwrap_or_else(|| "home:background".into());
+            let body = a.body();
+            let anchor = a
+                .hits
+                .iter()
+                .find(|(_, hit)| hit == &id)
+                .map(|(r, _)| POINT {
+                    x: r.left,
+                    y: r.bottom,
+                })
+                .unwrap_or(POINT {
+                    x: body.left + a.px(52),
+                    y: body.top + a.px(48),
+                });
+            Some((a.h, anchor, id))
+        })
+        .flatten();
+        if let Some((owner, anchor, id)) = home {
+            // The popup owns a message loop, so release the App borrow first.
+            home::menu(owner, anchor, &id);
+            return true;
+        }
     }
     let mut name = [0; 64];
     let n = GetClassNameW(m.hwnd, &mut name);

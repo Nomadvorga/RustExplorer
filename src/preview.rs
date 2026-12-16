@@ -26,7 +26,7 @@ pub struct Preview {
     text: Option<String>,
 }
 
-struct Bitmap(HBITMAP);
+pub(crate) struct Bitmap(pub HBITMAP);
 
 impl Drop for Bitmap {
     fn drop(&mut self) {
@@ -341,7 +341,7 @@ impl Preview {
 }
 
 impl Bitmap {
-    unsafe fn draw(&self, dc: HDC, r: RECT) {
+    pub(crate) unsafe fn draw(&self, dc: HDC, r: RECT) {
         let mut bm = BITMAP::default();
         if GetObjectW(
             self.0.into(),

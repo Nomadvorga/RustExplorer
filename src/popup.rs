@@ -27,6 +27,7 @@ pub enum Style {
     Folders,
     New,
     Sort,
+    Filter,
     View,
     More,
 }
@@ -117,6 +118,26 @@ impl Style {
                     (228, 0),
                 ],
             ),
+            Self::Filter => (
+                228.,
+                &[
+                    (0, 67),
+                    (15, 53),
+                    (32, 42),
+                    (45, 35),
+                    (62, 28),
+                    (78, 22),
+                    (96, 17),
+                    (109, 15),
+                    (126, 10),
+                    (143, 7),
+                    (160, 5),
+                    (176, 3),
+                    (190, 2),
+                    (206, 1),
+                    (239, 0),
+                ],
+            ),
             Self::View => (
                 362.,
                 &[
@@ -146,7 +167,13 @@ impl Style {
                     (234, 0),
                 ],
             ),
-            Self::Context => return (12. * (1. - ms / 105.).max(0.).powi(3)).round() as i32,
+            Self::Context => {
+                return if ms >= 200. {
+                    0
+                } else {
+                    (12. * (1. - ms / 200.).max(0.).powi(3)).round().max(1.) as i32
+                };
+            }
         };
         for pair in samples.windows(2) {
             let [(t0, d0), (t1, d1)] = [pair[0], pair[1]];
@@ -182,6 +209,7 @@ impl<'a> Menu<'a> {
         let width = match style {
             Style::New => 207,
             Style::Sort => 195,
+            Style::Filter => 168,
             Style::View => 212,
             Style::More => {
                 if rows
@@ -194,16 +222,19 @@ impl<'a> Menu<'a> {
                 }
             }
             _ if bottom.is_empty() => 375,
-            _ => 408,
+            _ => 416,
         };
         let tall = matches!(style, Style::Sort | Style::View);
-        let pad = if tall || matches!(style, Style::New | Style::Folders) {
+        let pad = if tall || matches!(style, Style::New | Style::Folders | Style::Filter) {
             2
         } else {
             4
         };
         let row_height = |row: &Row| {
-            if tall || (style == Style::More && row.submenu) {
+            if tall
+                || (style == Style::More && row.submenu)
+                || (style == Style::Context && row.id == "more")
+            {
                 40
             } else {
                 32
@@ -213,10 +244,18 @@ impl<'a> Menu<'a> {
         let mut lines = Vec::new();
         let body_height: i32 = rows
             .iter()
-            .map(|row| if row.title.is_empty() { 9 } else { 32 })
+            .map(|row| {
+                if row.title.is_empty() {
+                    9
+                } else {
+                    row_height(row)
+                }
+            })
             .sum();
-        let strip_first = !bottom.is_empty() && px(body_height + 68) <= available_below;
-        let mut y = if strip_first { 64 } else { pad };
+        let strip_height = if style == Style::Context { 58 } else { 59 };
+        let body_top = strip_height + 5;
+        let strip_first = !bottom.is_empty() && px(body_height + body_top + pad) <= available_below;
+        let mut y = if strip_first { body_top } else { pad };
         for row in rows {
             if row.title.is_empty() {
                 lines.push(px(y + if tall { 1 } else { 4 }));
@@ -235,33 +274,33 @@ impl<'a> Menu<'a> {
         }
         let strip = items.len();
         if !bottom.is_empty() {
-            lines.push(px(if strip_first { 59 } else { y + 4 }));
+            lines.push(px(if strip_first { strip_height } else { y + 4 }));
             let top = if strip_first { 0 } else { y + 5 };
             let n = bottom.len() as i32;
-            let cell = ((width - 8) / n).min(66);
-            let mut x = 1;
+            let cell = ((width - 8) / n).min(if style == Style::Context { 65 } else { 66 });
+            let mut x = if style == Style::Context { 0 } else { 1 };
             for row in bottom {
                 if !row.title.is_empty() {
                     items.push(Item {
                         row,
-                        rect: rect(px(x), px(top), px(x + cell), px(top + 59)),
+                        rect: rect(px(x), px(top), px(x + cell), px(top + strip_height)),
                     });
                 }
                 x += cell;
             }
             if !strip_first {
-                y += 60;
+                y += if style == Style::Context {
+                    5 + strip_height
+                } else {
+                    60
+                };
             }
         }
         Self {
             page: items.len(),
             first: Cell::new(0),
             style,
-            renderer: std::cell::RefCell::new(if style == Style::Context {
-                None
-            } else {
-                unsafe { crate::labels::Renderer::new().ok() }
-            }),
+            renderer: std::cell::RefCell::new(unsafe { crate::labels::Renderer::new().ok() }),
             wheel: Cell::new(0),
             items,
             strip,
@@ -507,7 +546,7 @@ impl<'a> Menu<'a> {
             let item = &self.items[i];
             let row = item.row;
             let r = self.items[i - self.first.get()].rect;
-            if self.hot.get() == Some(i) && self.keyboard.get() && command {
+            if self.hot.get() == Some(i) && self.keyboard.get() && (command || i < self.strip) {
                 let inset = if self.style == Style::More { 3 } else { 0 };
                 let outset = if self.style == Style::More { px(3) } else { 0 };
                 for (n, c) in [
@@ -541,27 +580,73 @@ impl<'a> Menu<'a> {
                         brush,
                     );
                 }
-                text(
-                    &row.icon,
-                    action,
-                    fg,
-                    RECT {
-                        bottom: r.top + px(35),
-                        ..r
-                    },
-                    DT_CENTER,
-                );
-                text(
-                    &row.title,
-                    small,
-                    fg,
-                    RECT {
-                        top: r.top + px(30),
-                        bottom: r.bottom - px(3),
-                        ..r
-                    },
-                    DT_CENTER,
-                );
+                if !command {
+                    let center = (r.left + r.right) / 2;
+                    let bounds = rect(
+                        center - px(8),
+                        r.top + px(9),
+                        center + px(8),
+                        r.top + px(25),
+                    );
+                    if !row.image.0.is_invalid() {
+                        let _ = DrawIconEx(
+                            dc,
+                            bounds.left,
+                            bounds.top,
+                            row.image.0,
+                            px(16),
+                            px(16),
+                            0,
+                            None,
+                            DI_NORMAL,
+                        );
+                    } else if let Some(symbol) = crate::labels::CommandIcon::flyout(
+                        &row.id,
+                        &row.icon,
+                        bounds,
+                        self.dark,
+                        self.accent,
+                    ) {
+                        icons.push(symbol);
+                    } else {
+                        labels.push(
+                            crate::labels::Label::new(bounds, &row.icon, fg, px(16), false)
+                                .symbol(),
+                        );
+                    }
+                    labels.push(
+                        crate::labels::Label::new(
+                            rect(r.left, r.top + px(30), r.right, r.bottom - px(3)),
+                            &row.title,
+                            fg,
+                            px(13),
+                            false,
+                        )
+                        .centered(),
+                    );
+                } else {
+                    text(
+                        &row.icon,
+                        action,
+                        fg,
+                        RECT {
+                            bottom: r.top + px(35),
+                            ..r
+                        },
+                        DT_CENTER,
+                    );
+                    text(
+                        &row.title,
+                        small,
+                        fg,
+                        RECT {
+                            top: r.top + px(30),
+                            bottom: r.bottom - px(3),
+                            ..r
+                        },
+                        DT_CENTER,
+                    );
+                }
             } else {
                 let col = |x, end| rect(x, r.top, end, r.bottom);
                 let hint = w - px(83);
@@ -590,12 +675,19 @@ impl<'a> Menu<'a> {
                     } else {
                         0
                     };
-                if row.checked {
+                if row.checked && self.style == Style::Filter {
+                    icons.push(crate::labels::CommandIcon::radio(
+                        rect(px(13), mid - px(8), px(29), mid + px(8)),
+                        if self.dark { 0xcfcfcf } else { muted },
+                    ));
+                } else if row.checked {
                     SetDCBrushColor(dc, COLORREF(muted));
                     let _ = Ellipse(dc, px(18), mid - px(2), px(24), mid + px(4));
                 }
                 let bounds = rect(px(gutter), mid - px(8), px(gutter + 16), mid + px(8));
-                if let Some(symbol) = command
+                if let Some(symbol) = image
+                    .0
+                    .is_invalid()
                     .then(|| {
                         crate::labels::CommandIcon::flyout(
                             &row.id,
@@ -608,6 +700,10 @@ impl<'a> Menu<'a> {
                     .flatten()
                 {
                     icons.push(symbol);
+                } else if image.0.is_invalid() && !command {
+                    labels.push(
+                        crate::labels::Label::new(bounds, &row.icon, color, px(16), false).symbol(),
+                    );
                 } else if image.0.is_invalid() {
                     text(
                         &row.icon,
@@ -629,7 +725,7 @@ impl<'a> Menu<'a> {
                         DI_NORMAL,
                     );
                 }
-                if command {
+                {
                     let start = match self.style {
                         Style::Folders => 15,
                         Style::View => 71,
@@ -643,33 +739,40 @@ impl<'a> Menu<'a> {
                         } else {
                             2
                         }
-                    } else {
+                    } else if command {
                         1
+                    } else {
+                        0
                     });
-                    labels.push(crate::labels::Label::new(
-                        rect(px(start), r.top - offset, edge, r.bottom - offset),
+                    let text_edge = if !command && !row.hint.is_empty() {
+                        hint - px(6)
+                    } else {
+                        edge
+                    };
+                    let label = crate::labels::Label::new(
+                        rect(px(start), r.top - offset, text_edge, r.bottom - offset),
                         &row.title,
                         fg,
                         px(14),
                         false,
+                    );
+                    labels.push(if self.style == Style::Filter {
+                        label.home(255)
+                    } else {
+                        label
+                    });
+                }
+                if !command {
+                    labels.push(crate::labels::Label::new(
+                        col(hint, edge),
+                        &row.hint,
+                        muted,
+                        px(12),
+                        false,
                     ));
                 } else {
-                    text(
-                        &row.title,
-                        title,
-                        fg,
-                        col(
-                            px(43),
-                            if row.hint.is_empty() {
-                                edge
-                            } else {
-                                hint - px(6)
-                            },
-                        ),
-                        DT_LEFT,
-                    );
+                    text(&row.hint, small, muted, col(hint, edge), DT_LEFT);
                 }
-                text(&row.hint, small, muted, col(hint, edge), DT_LEFT);
                 if row.submenu {
                     text(
                         "\u{e76c}",
@@ -813,7 +916,11 @@ impl<'a> Panel<'a> {
         let menu = Box::new(menu);
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("RustExplorer.ActionPopup"),
+            if menu.style == Style::Context {
+                w!("RustExplorer.ContextPopup")
+            } else {
+                w!("RustExplorer.ActionPopup")
+            },
             w!(""),
             WS_POPUP,
             x,
@@ -874,6 +981,18 @@ impl<'a> Panel<'a> {
         }
         let px = |v: i32| (v * menu.dpi + 48) / 96;
         let inset = px(4);
+        if style == Style::Context {
+            menu.width = px(378);
+            let shift = px(4) - px(2);
+            menu.height -= 2 * shift;
+            for item in &mut menu.items {
+                item.rect.top -= shift;
+                item.rect.bottom -= shift;
+            }
+            for line in &mut menu.lines {
+                *line -= shift;
+            }
+        }
         let dc = GetDC(Some(self.h));
         if !dc.is_invalid() {
             let font = crate::paint::font(px(14), false, false);
@@ -896,7 +1015,7 @@ impl<'a> Panel<'a> {
             let _ = DeleteObject(font.into());
             ReleaseDC(Some(self.h), dc);
         }
-        let right = self.x + self.menu.width - inset;
+        let right = self.x + self.menu.width - if style == Style::Context { 0 } else { inset };
         let space_right = work.right - right;
         let space_left = self.x + inset - work.left;
         menu.width = menu.width.min(
@@ -914,8 +1033,11 @@ impl<'a> Panel<'a> {
             self.x - menu.width + inset
         };
         let x = x.clamp(work.left, (work.right - menu.width).max(work.left));
-        let y = (self.y + self.menu.items[index - self.menu.first.get()].rect.top - inset)
-            .clamp(work.top, (work.bottom - menu.height).max(work.top));
+        let (window_offset, content_offset) = self.menu.offsets();
+        let y = (self.y + window_offset + self.menu.items[index - self.menu.first.get()].rect.top
+            - content_offset
+            - if style == Style::Context { 0 } else { inset })
+        .clamp(work.top, (work.bottom - menu.height).max(work.top));
         if keyboard {
             menu.hot.set(Some(0));
             menu.keyboard.set(true);
@@ -1020,34 +1142,39 @@ unsafe fn show_at(
         start.clamp(low, (high - size).max(low))
     };
     let instance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
-    let class = w!("RustExplorer.ActionPopup");
-    RegisterClassW(&WNDCLASSW {
-        style: CS_DROPSHADOW,
-        lpfnWndProc: Some(window),
-        hInstance: instance,
-        hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
-        lpszClassName: class,
-        ..Default::default()
-    });
+    for (class, class_style) in [
+        (w!("RustExplorer.ContextPopup"), WNDCLASS_STYLES::default()),
+        (w!("RustExplorer.ActionPopup"), CS_DROPSHADOW),
+    ] {
+        RegisterClassW(&WNDCLASSW {
+            style: class_style,
+            lpfnWndProc: Some(window),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+            lpszClassName: class,
+            ..Default::default()
+        });
+    }
     let px = |v: i32| (v * menu.dpi + 48) / 96;
     let x = match style {
         Style::New => screen.x - px(3),
         Style::Sort => screen.x + px(61) - menu.width / 2,
+        Style::Filter => screen.x - menu.width / 2,
         Style::View => screen.x + px(62) - menu.width / 2,
         Style::More => screen.x + px(45) - menu.width,
         _ => place(screen.x, menu.width, work.left, work.right),
     }
     .clamp(work.left, (work.right - menu.width).max(work.left));
-    let y = if style != Style::Context && screen.y + menu.height > work.bottom {
+    let offset = match style {
+        Style::Sort | Style::View | Style::Filter => 11,
+        Style::New => 11,
+        Style::More => 7,
+        Style::Folders => 2,
+        _ => 0,
+    };
+    let y = if style != Style::Context && screen.y + px(offset) + menu.height > work.bottom {
         (screen.y - (menu.dpi * 32 + 48) / 96 - menu.height).max(work.top)
     } else {
-        let offset = match style {
-            Style::Sort | Style::View => 11,
-            Style::New => 11,
-            Style::More => 7,
-            Style::Folders => 2,
-            _ => 0,
-        };
         place(screen.y + px(offset), menu.height, work.top, work.bottom)
     };
     // Keep focus in the originating Explorer control and route menu keys here.

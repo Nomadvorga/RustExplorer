@@ -187,7 +187,18 @@ impl App {
         } else {
             glyph
         };
-        text(dc, r, glyph, col, self.px(size), true, false);
+        let mut ink_rect = r;
+        if matches!(id, "address" | "pc") {
+            ink_rect.top += self.px(1);
+            ink_rect.bottom += self.px(1);
+        }
+        if matches!(id, "newtab" | "min") {
+            ink_rect.left += self.px(1);
+            ink_rect.right += self.px(1);
+            ink_rect.top += self.px(1);
+            ink_rect.bottom += self.px(1);
+        }
+        text(dc, ink_rect, glyph, col, self.px(size), true, false);
     }
     pub unsafe fn paint(&mut self, dest: HDC) {
         if self.tabs.is_empty() {
@@ -307,7 +318,7 @@ impl App {
                     self.header_rect(x + width - 31, 12, 22, 23),
                     &format!("!{i}"),
                     "\u{e8bb}",
-                    10,
+                    9,
                     true,
                 );
             }
@@ -347,7 +358,7 @@ impl App {
                 self.header_rect(7 + i * 48, 44, 40, 40),
                 id,
                 g,
-                14,
+                12,
                 enabled,
             );
         }
@@ -400,8 +411,12 @@ impl App {
             self.button(
                 dc,
                 self.header_rect(206, 49, 32, 30),
-                "pc",
-                "\u{e7f4}",
+                if self.on_home() { "address" } else { "pc" },
+                if self.on_home() {
+                    "\u{e80f}"
+                } else {
+                    "\u{e7f4}"
+                },
                 16,
                 true,
             );
@@ -551,13 +566,30 @@ impl App {
         let selected = self.counts.1 > 0;
         let mut icons = Vec::with_capacity(11);
         let compact = w < 864;
+        let home = self.on_home();
+        // Native Home toolbar measurements at 96 DPI, in filter-menu order.
+        let (filter_width, filter_label) = [
+            (102, "Фильтр"),
+            (91, "Word"),
+            (88, "Excel"),
+            (121, "PowerPoint"),
+            (138, "Изображения"),
+            (95, "Видео"),
+            (82, "PDF"),
+        ]
+        .get(self.tab().home.filter_index())
+        .copied()
+        .unwrap_or((102, "Фильтр"));
+        let filter_more = 696 + filter_width;
+        let filter = home && w >= 918 && filter_more + 40 <= w - 107;
         for (x, width, id, g, label) in [
             (10, 98, "new", "\u{ecc8}", "Создать"),
             (418, 124, "sort", "\u{e8cb}", "Сортировать"),
             (554, 128, "view", "\u{e700}", "Просмотреть"),
+            (687, filter_width, "filter", "\u{e71c}", filter_label),
             (w - 107, 101, "panel", "\u{e8a1}", "Сведения"),
         ] {
-            if compact && id == "view" {
+            if (compact && id == "view") || (id == "filter" && !filter) {
                 continue;
             }
             let short = w < 730 && id == "panel";
@@ -571,7 +603,7 @@ impl App {
                 x
             };
             let width = if short { 42 } else { width };
-            let enabled = id != "new" || self.tab().can_create();
+            let enabled = (id != "new" || self.tab().can_create()) && !(home && id == "sort");
             let ink = if enabled {
                 fg
             } else if self.dark {
@@ -626,7 +658,10 @@ impl App {
             (5, "delete", "\u{e74d}"),
         ] {
             let enabled = if id == "paste" {
-                windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP.0 as u32)
+                !home
+                    && windows::Win32::System::DataExchange::IsClipboardFormatAvailable(
+                        CF_HDROP.0 as u32,
+                    )
                     .is_ok()
             } else if id == "share" {
                 self.can_share
@@ -643,10 +678,16 @@ impl App {
             );
             icons.push(CommandIcon::new(self, id, g, 142 + 48 * i, enabled));
         }
-        let more = if compact { 549 } else { 692 };
+        let more = if compact {
+            549
+        } else if filter {
+            filter_more
+        } else {
+            692
+        };
         self.button(dc, self.header_rect(more, 95, 40, 36), "more", "", 16, true);
         icons.push(CommandIcon::new(self, "more", "\u{e712}", more + 20, true));
-        for x in [115, 408, if compact { -2 } else { 687 }] {
+        for x in [115, 408, if compact { -2 } else { more - 5 }] {
             fill(
                 dc,
                 self.header_rect(x, 97, 1, 32),
@@ -683,6 +724,9 @@ impl App {
                 0,
             );
         }
+        if home {
+            self.paint_home(dc);
+        }
         if self.panel != 0 {
             self.preview.paint(
                 dc,
@@ -712,7 +756,12 @@ impl App {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(if self.dark { 0xdedede } else { fg }));
         let mut bounds = self.rect(14, h - 24, w - 80, 24);
-        for label in [format!("Элементов: {}", self.counts.0), selection] {
+        let item_count = if home {
+            self.home_item_count()
+        } else {
+            self.counts.0 as usize
+        };
+        for label in [format!("Элементов: {}", item_count), selection] {
             if label.is_empty() || bounds.left >= bounds.right {
                 break;
             }
@@ -744,43 +793,45 @@ impl App {
         }
         SelectObject(dc, previous);
         DeleteObject(face.into());
-        let details = self.details_mode;
-        fill(
-            dc,
-            self.rect(w - if details { 52 } else { 28 }, h - 24, 24, 24),
-            if self.dark { 0x636363 } else { 0xdddddd },
-            0,
-        );
-        fill(
-            dc,
-            self.rect(w - if details { 51 } else { 27 }, h - 23, 22, 22),
-            if self.dark { 0x4d4d4d } else { 0xdddddd },
-            0,
-        );
-        self.button(
-            dc,
-            self.rect(w - 52, h - 24, 24, 24),
-            "details",
-            "",
-            16,
-            true,
-        );
-        self.button(dc, self.rect(w - 28, h - 24, 24, 24), "icons", "", 16, true);
-        let ink = if self.dark { 0xb7b7b9 } else { 0x515151 };
-        let paper = if self.dark { 0 } else { base };
-        fill(
-            dc,
-            self.rect(w - 47, h - 19, 16, 16),
-            if self.dark { 0xc0c0c2 } else { ink },
-            self.px(4),
-        );
-        for offset in [8, 11, 14, 17] {
-            fill(dc, self.rect(w - 45, h - 24 + offset, 12, 1), paper, 0);
+        if !home {
+            let details = self.details_mode;
+            fill(
+                dc,
+                self.rect(w - if details { 52 } else { 28 }, h - 24, 24, 24),
+                if self.dark { 0x636363 } else { 0xdddddd },
+                0,
+            );
+            fill(
+                dc,
+                self.rect(w - if details { 51 } else { 27 }, h - 23, 22, 22),
+                if self.dark { 0x4d4d4d } else { 0xdddddd },
+                0,
+            );
+            self.button(
+                dc,
+                self.rect(w - 52, h - 24, 24, 24),
+                "details",
+                "",
+                16,
+                true,
+            );
+            self.button(dc, self.rect(w - 28, h - 24, 24, 24), "icons", "", 16, true);
+            let ink = if self.dark { 0xb7b7b9 } else { 0x515151 };
+            let paper = if self.dark { 0 } else { base };
+            fill(
+                dc,
+                self.rect(w - 47, h - 19, 16, 16),
+                if self.dark { 0xc0c0c2 } else { ink },
+                self.px(4),
+            );
+            for offset in [8, 11, 14, 17] {
+                fill(dc, self.rect(w - 45, h - 24 + offset, 12, 1), paper, 0);
+            }
+            fill(dc, self.rect(w - 24, h - 20, 16, 16), ink, self.px(4));
+            fill(dc, self.rect(w - 22, h - 18, 12, 10), paper, 0);
+            fill(dc, self.rect(w - 21, h - 17, 10, 8), fg, 0);
+            fill(dc, self.rect(w - 22, h - 7, 12, 1), paper, 0);
         }
-        fill(dc, self.rect(w - 24, h - 20, 16, 16), ink, self.px(4));
-        fill(dc, self.rect(w - 22, h - 18, 12, 10), paper, 0);
-        fill(dc, self.rect(w - 21, h - 17, 10, 8), fg, 0);
-        fill(dc, self.rect(w - 22, h - 7, 12, 1), paper, 0);
         BitBlt(
             dest,
             0,

@@ -3,7 +3,7 @@ use crate::{
     sidebar::{small_icon, Icon},
 };
 use windows::{
-    core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR},
+    core::{w, Interface, Result, GUID, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -125,6 +125,15 @@ unsafe fn shell_string(p: PWSTR) -> String {
 }
 
 unsafe fn resource_icon(reference: &str) -> Option<Icon> {
+    let mut reference = reference.trim().trim_start_matches('@').to_owned();
+    if reference.contains('%') {
+        for (key, value) in std::env::vars_os() {
+            reference = reference.replace(
+                &format!("%{}%", key.to_string_lossy()),
+                &value.to_string_lossy(),
+            );
+        }
+    }
     let mut file: Vec<_> = reference.encode_utf16().chain([0]).collect();
     let index = PathParseIconLocationW(PWSTR(file.as_mut_ptr()));
     let mut icon = Icon::default();
@@ -159,8 +168,9 @@ unsafe fn association_icon(ext: &str) -> Option<Icon> {
             return Some(icon);
         }
     }
-    assoc(ASSOCSTR_APPICONREFERENCE)
+    assoc(ASSOCSTR_DEFAULTICON)
         .and_then(|s| resource_icon(&s))
+        .or_else(|| assoc(ASSOCSTR_APPICONREFERENCE).and_then(|s| resource_icon(&s)))
         .or_else(|| assoc(ASSOCSTR_EXECUTABLE).and_then(|s| resource_icon(&s)))
 }
 
@@ -168,17 +178,182 @@ unsafe fn command_icon(cmd: &IExplorerCommand, items: &IShellItemArray) -> Optio
     resource_icon(&shell_string(cmd.GetIcon(items).ok()?))
 }
 
+unsafe fn rar_icon() -> Option<Icon> {
+    registry_string(r"WinRAR\DefaultIcon", "")
+        .and_then(|reference| resource_icon(&reference))
+        .or_else(|| association_icon(".rar"))
+}
+
+unsafe fn registry_string(key: &str, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let mut buf = [0u16; 4096];
+    let mut bytes = std::mem::size_of_val(&buf) as u32;
+    RegGetValueW(
+        HKEY_CLASSES_ROOT,
+        &HSTRING::from(key),
+        &HSTRING::from(value),
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+        None,
+        Some(buf.as_mut_ptr().cast()),
+        Some(&mut bytes),
+    )
+    .ok()
+    .ok()?;
+    PCWSTR(buf.as_ptr())
+        .to_string()
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+unsafe fn registry_keys(path: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::*;
+    let mut key = HKEY::default();
+    if RegOpenKeyExW(
+        HKEY_CLASSES_ROOT,
+        &HSTRING::from(path),
+        None,
+        KEY_READ,
+        &mut key,
+    )
+    .is_err()
+    {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        if RegEnumKeyExW(
+            key,
+            index,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut len,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err()
+        {
+            break;
+        }
+        result.push(String::from_utf16_lossy(&name[..len as usize]));
+    }
+    let _ = RegCloseKey(key);
+    result
+}
+
+struct RegisteredCommand {
+    item_type: String,
+    verb: String,
+    cls: GUID,
+}
+
+// Read the current user's installed declarations, not guessed product CLSIDs or
+// executable command lines. Cache metadata only; COM objects stay on this STA.
+unsafe fn registered_commands() -> &'static [RegisteredCommand] {
+    static COMMANDS: std::sync::OnceLock<Vec<RegisteredCommand>> = std::sync::OnceLock::new();
+    COMMANDS.get_or_init(|| {
+        let mut commands = Vec::new();
+        for item_type in ["Directory", "Folder", "AllFilesystemObjects", "*"] {
+            let root = format!(r"{item_type}\shell");
+            for verb in registry_keys(&root) {
+                if let Some(cls) = registry_string(&format!(r"{root}\{verb}"), "ExplorerCommandHandler")
+                    .and_then(|s| GUID::try_from(s.trim_matches(['{', '}'])).ok()) {
+                    commands.push(RegisteredCommand { item_type: item_type.into(), verb, cls });
+                }
+            }
+        }
+        let repository = r"Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Packages";
+        for package in registry_keys(r"PackagedCom\Package") {
+            let Some(root) = registry_string(&format!(r"{repository}\{package}"), "Path") else {
+                continue;
+            };
+            let Ok(xml) = std::fs::read_to_string(std::path::Path::new(&root).join("AppxManifest.xml")) else {
+                continue;
+            };
+            let Ok(doc) = resvg::usvg::roxmltree::Document::parse(&xml) else { continue };
+            for extension in doc.descendants().filter(|n| n.is_element()
+                && n.tag_name().name() == "Extension"
+                && n.attribute("Category") == Some("windows.fileExplorerContextMenus")) {
+                for item in extension.descendants().filter(|n| n.is_element() && n.tag_name().name() == "ItemType") {
+                    let Some(item_type) = item.attribute("Type") else { continue };
+                    for verb in item.children().filter(|n| n.is_element() && n.tag_name().name() == "Verb") {
+                        let Some(cls) = verb.attribute("Clsid")
+                            .and_then(|s| GUID::try_from(s.trim_matches(['{', '}'])).ok()) else { continue };
+                        commands.push(RegisteredCommand { item_type: item_type.into(),
+                            verb: verb.attribute("Id").unwrap_or_default().into(), cls });
+                    }
+                }
+            }
+        }
+        commands
+    })
+}
+
+unsafe fn explorer_row(
+    cmd: &IExplorerCommand,
+    items: &IShellItemArray,
+    view: &IShellView,
+    commands: &mut Vec<IExplorerCommand>,
+    depth: usize,
+) -> Option<Row> {
+    if depth >= 4 {
+        return None;
+    }
+    if let Ok(site) = cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>() {
+        let _ = site.SetSite(view);
+    }
+    if !cmd.GetState(items, false).is_ok_and(|state| state & 3 == 0) {
+        return None;
+    }
+    let title = shell_string(cmd.GetTitle(items).ok()?).replace('&', "");
+    if title.is_empty() {
+        return None;
+    }
+    let mut entry = row(&format!("ext{}", commands.len()), &title, "", "", false);
+    entry.image = command_icon(cmd, items).unwrap_or_default();
+    commands.push(cmd.clone());
+    if let Ok(children) = cmd.EnumSubCommands() {
+        for _ in 0..128 {
+            let mut slot = [None];
+            if children.Next(&mut slot, None).is_err() {
+                break;
+            }
+            let Some(child) = slot[0].take() else { break };
+            if let Some(mut row) = explorer_row(&child, items, view, commands, depth + 1) {
+                if row.image.0.is_invalid() {
+                    row.image = CopyIcon(entry.image.0).ok().map(Icon).unwrap_or_default();
+                }
+                entry.children.push(row);
+            }
+        }
+    }
+    entry.submenu = !entry.children.is_empty();
+    Some(entry)
+}
+
 // Only promote commands present in this particular menu. Keep the original
 // position as the dispatch key even when two extensions use the same verb.
 fn promote(
     selection: bool,
     search: bool,
+    folder: bool,
     verb: &str,
     title: &str,
     sub: bool,
 ) -> Option<(u8, &'static str, &'static str, &'static str)> {
     let text = title.trim_end_matches(['.', '…', ' ']).to_lowercase();
     let label = text.as_str();
+    if folder
+        && sub
+        && matches!(
+            label,
+            "поделиться с" | "share with" | "give access to" | "предоставить доступ к"
+        )
+    {
+        return None;
+    }
     Some(if selection {
         match verb {
             "cut" => (100, "Вырезать", "\u{e8c6}", ""),
@@ -187,6 +362,13 @@ fn promote(
             "windows.modernshare" | "share" if !sub => (103, "Поделиться", "\u{e72d}", ""),
             "delete" => (104, "Удалить", "\u{e74d}", ""),
             "open" => (0, "Открыть", "\u{e8e5}", "Enter"),
+            "opennewtab" => (1, "Открыть в новой вкладке", "\u{e8f1}", ""),
+            "opennewwindow" => (2, "Открыть в новом окне", "\u{e8a7}", ""),
+            "pintohome" => (3, "Закрепить на панели быстрого доступа", "\u{e718}", ""),
+            "unpinfromhome" => (3, "Открепить от панели быстрого доступа", "\u{e77a}", ""),
+            "pintostartscreen" | "unpinfromstartscreen" => (4, "", "\u{e718}", ""),
+            "openprojectincodex" => (20, "", "", ""),
+            "openterminalhere" => (22, "", "\u{e756}", ""),
             "openwith" | "openas" => (1, "Открыть с помощью", "\u{e8e5}", ""),
             "opencontaining" | "openfilelocation" => (4, "Расположение файла", "\u{e838}", ""),
             "copyaspath" => (7, "Копировать как путь", "\u{e71b}", "Ctrl+Shift+C"),
@@ -222,9 +404,30 @@ fn promote(
                 _ if label.starts_with("сжать до") || label.starts_with("compress to") => {
                     (6, "", "\u{f012}", "")
                 }
-                "winrar" | "7-zip" | "nanazip" => (20, "", "\u{f012}", ""),
+                "открыть в новой вкладке" | "open in new tab" => {
+                    (1, "", "\u{e8f1}", "")
+                }
+                "открыть в новом окне" | "open in new window" => {
+                    (2, "", "\u{e8a7}", "")
+                }
+                "закрепить на панели быстрого доступа" | "pin to quick access" => {
+                    (3, "", "\u{e718}", "")
+                }
+                "открепить от панели быстрого доступа" | "unpin from quick access" => {
+                    (3, "", "\u{e77a}", "")
+                }
+                "закрепить на начальном экране"
+                | "закрепить в меню \"пуск\""
+                | "открепить от меню \"пуск\""
+                | "pin to start"
+                | "unpin from start" => (4, "", "\u{e718}", ""),
+                "open project in chatgpt" => (20, "", "", ""),
+                "открыть в терминале" | "open in terminal" => {
+                    (22, "", "\u{e756}", "")
+                }
+                "winrar" | "7-zip" | "nanazip" => (21, "", "\u{f012}", ""),
                 _ if label.contains("блокнот") || label.contains("notepad") => {
-                    (21, "", "\u{e70f}", "")
+                    (23, "", "\u{e70f}", "")
                 }
                 _ => return None,
             },
@@ -268,6 +471,70 @@ unsafe fn item(menu: HMENU, pos: u32) -> Result<MENUITEMINFOW> {
     };
     GetMenuItemInfoW(menu, pos, true, &mut info)?;
     Ok(info)
+}
+
+// Extensions such as WinRAR populate their submenu only after this notification.
+// Keep its original position, and copy the Shell-owned bitmaps while it is alive.
+unsafe fn submenu_rows(
+    cm: &IContextMenu,
+    menu: HMENU,
+    position: u32,
+    fallback: Option<&Icon>,
+    depth: usize,
+) -> Vec<Row> {
+    if depth >= 4 {
+        return Vec::new();
+    }
+    if let Ok(handler) = cm.cast::<IContextMenu3>() {
+        let _ = handler.HandleMenuMsg2(
+            WM_INITMENUPOPUP,
+            WPARAM(menu.0 as usize),
+            LPARAM(position as isize),
+            None,
+        );
+    } else if let Ok(handler) = cm.cast::<IContextMenu2>() {
+        let _ = handler.HandleMenuMsg(
+            WM_INITMENUPOPUP,
+            WPARAM(menu.0 as usize),
+            LPARAM(position as isize),
+        );
+    }
+    let mut rows = Vec::new();
+    for pos in 0..GetMenuItemCount(Some(menu)).max(0).min(128) as u32 {
+        let Ok(info) = item(menu, pos) else { continue };
+        if info.fType.contains(MFT_SEPARATOR) {
+            if !rows.is_empty() && rows.last().is_some_and(|r: &Row| !r.title.is_empty()) {
+                rows.push(Row::default());
+            }
+            continue;
+        }
+        if info.fState.0 & MFS_DISABLED.0 != 0 {
+            continue;
+        }
+        let sub = !info.hSubMenu.is_invalid();
+        if !sub && !(FIRST..=LAST).contains(&info.wID) {
+            continue;
+        }
+        let title = menu_title(menu, pos);
+        if title.is_empty() {
+            continue;
+        }
+        let mut entry = row(&format!("native{}", info.wID), &title, "", "", sub);
+        entry.image = menu_image(menu, pos)
+            .or_else(|| fallback.and_then(|i| CopyIcon(i.0).ok().map(Icon)))
+            .unwrap_or_default();
+        if sub {
+            entry.children = submenu_rows(cm, info.hSubMenu, pos, fallback, depth + 1);
+            if entry.children.is_empty() {
+                continue;
+            }
+        }
+        rows.push(entry);
+    }
+    while rows.last().is_some_and(|r| r.title.is_empty()) {
+        rows.pop();
+    }
+    rows
 }
 
 pub(crate) unsafe fn compress(
@@ -379,6 +646,11 @@ unsafe fn run(
         None
     };
     use windows::Win32::System::SystemServices::*;
+    let folder = selected.as_ref().is_some_and(|items| {
+        items
+            .GetAttributes(SIATTRIBFLAGS_AND, SFGAO_FOLDER)
+            .is_ok_and(|attrs| attrs.contains(SFGAO_FOLDER))
+    });
     let deferred = selected
         .as_ref()
         .filter(|items| items.GetCount().ok() == Some(1))
@@ -427,11 +699,28 @@ unsafe fn run(
                 verb(&cm, info.wID)
             };
             if let Some((rank, caption, icon, hint)) =
-                promote(selection, search, &name, &title, sub)
+                promote(selection, search, folder, &name, &title, sub)
             {
                 let caption = if caption.is_empty() { &title } else { caption };
                 if !caption.is_empty() {
-                    entries.push((rank, row(&pos.to_string(), caption, icon, hint, sub)));
+                    let mut entry = row(&pos.to_string(), caption, icon, hint, sub);
+                    entry.image = menu_image(menu.0, pos)
+                        .or_else(|| {
+                            (title.eq_ignore_ascii_case("WinRAR"))
+                                .then(|| rar_icon())
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    if sub {
+                        entry.children = submenu_rows(
+                            &cm,
+                            info.hSubMenu,
+                            pos,
+                            (!entry.image.0.is_invalid()).then_some(&entry.image),
+                            0,
+                        );
+                    }
+                    entries.push((rank, entry));
                 }
             }
         }
@@ -456,7 +745,9 @@ unsafe fn run(
             if !attrs.contains(required) {
                 continue;
             }
-            if let Some((rank, caption, icon, hint)) = promote(true, search, verb, title, sub) {
+            if let Some((rank, caption, icon, hint)) =
+                promote(true, search, false, verb, title, sub)
+            {
                 entries.push((rank, row(&format!("shell{rank}"), caption, icon, hint, sub)));
             }
         }
@@ -464,6 +755,27 @@ unsafe fn run(
     } else {
         query()?
     };
+    // These are real RustExplorer operations. The stock verbs can be omitted by
+    // the embedded Shell view because they are marked OnlyInBrowserWindow.
+    if folder
+        && selected
+            .as_ref()
+            .is_some_and(|items| items.GetCount().ok() == Some(1))
+    {
+        for (rank, id, title, glyph) in [
+            (1, "app:newtab", "Открыть в новой вкладке", "\u{e8f1}"),
+            (2, "app:newwindow", "Открыть в новом окне", "\u{e8a7}"),
+        ] {
+            if let Some((_, entry)) = entries.iter_mut().find(|(r, _)| *r == rank) {
+                entry.id = id.into();
+                entry.title = title.into();
+                entry.submenu = false;
+                entry.children.clear();
+            } else {
+                entries.push((rank, row(id, title, glyph, "", false)));
+            }
+        }
+    }
     if !selection {
         for (rank, id, title, icon) in [
             (0, "view", "Вид", "\u{e8a9}"),
@@ -483,11 +795,21 @@ unsafe fn run(
                 .and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH))
             {
                 let path = shell_string(p);
-                open.image = std::path::Path::new(&path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .and_then(|e| association_icon(&format!(".{e}")))
-                    .unwrap_or_else(|| small_icon(&path));
+                open.image = if folder {
+                    let explorer = std::env::var_os("WINDIR")
+                        .map(std::path::PathBuf::from)
+                        .map(|root| root.join("explorer.exe"))
+                        .map(|path| small_icon(&path.to_string_lossy()));
+                    explorer
+                        .filter(|icon| !icon.0.is_invalid())
+                        .unwrap_or_else(|| small_icon(&path))
+                } else {
+                    std::path::Path::new(&path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(|e| association_icon(&format!(".{e}")))
+                        .unwrap_or_else(|| small_icon(&path))
+                };
             }
         }
         for (rank, cls, title, glyph) in [
@@ -504,13 +826,13 @@ unsafe fn run(
                 "\u{f012}",
             ),
             (
-                20,
+                21,
                 GUID::from_u128(0xb41db860_64e4_11d2_9906_e49fadc173ca),
                 "WinRAR",
                 "\u{f012}",
             ),
             (
-                21,
+                23,
                 GUID::from_u128(0xca6cc9f1_867a_481e_951e_a28c5e4f01ea),
                 "Изменить в Блокноте",
                 "\u{e70f}",
@@ -529,13 +851,13 @@ unsafe fn run(
                 continue;
             }
             let id = format!("ext{}", extensions.len());
-            let mut entry = row(&id, title, glyph, "", matches!(rank, 6 | 20));
+            let mut entry = row(&id, title, glyph, "", matches!(rank, 6 | 21));
             entry.image=command_icon(&cmd,items).or_else(||match rank {
-                20=>association_icon(".rar"),
-                21=>Some(small_icon("::{4234d49b-0245-4df3-b780-3893943456e1}\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")),
+                21=>rar_icon(),
+                23=>Some(small_icon("::{4234d49b-0245-4df3-b780-3893943456e1}\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")),
                 _=>None,
             }).unwrap_or_default();
-            if rank == 20 {
+            if rank == 21 {
                 if let Ok(children) = cmd.EnumSubCommands() {
                     loop {
                         let mut slot = [None];
@@ -570,6 +892,44 @@ unsafe fn run(
             }
             entries.push((rank, entry));
             extensions.insert(id[3..].parse().unwrap(), cmd);
+        }
+        let mut seen = Vec::new();
+        for registered in registered_commands() {
+            let applies = match registered.item_type.as_str() {
+                "Directory" | "Folder" => folder,
+                "AllFilesystemObjects" => true,
+                "*" => !folder,
+                _ => false,
+            };
+            if !applies || seen.contains(&registered.cls) {
+                continue;
+            }
+            let Ok(cmd) =
+                CoCreateInstance::<_, IExplorerCommand>(&registered.cls, None, CLSCTX_ALL)
+            else {
+                continue;
+            };
+            let Some(entry) = explorer_row(&cmd, items, &view, &mut extensions, 0) else {
+                continue;
+            };
+            seen.push(registered.cls);
+            // Keep populated legacy cascades (notably WinRAR), but prefer a live
+            // packaged command over a stale classic executable registration.
+            if entries
+                .iter()
+                .any(|(_, r)| r.title.eq_ignore_ascii_case(&entry.title) && !r.children.is_empty())
+            {
+                continue;
+            }
+            entries.retain(|(_, r)| !r.title.eq_ignore_ascii_case(&entry.title));
+            let rank = if registered.verb.eq_ignore_ascii_case("OpenTerminalHere") {
+                22
+            } else if entry.title.eq_ignore_ascii_case("WinRAR") {
+                21
+            } else {
+                20
+            };
+            entries.push((rank, entry));
         }
         if search && !entries.iter().any(|(k, _)| *k == 4) {
             entries.push((
@@ -613,7 +973,30 @@ unsafe fn run(
     let Some(choice) = popup::show(owner, screen, &rows, &bottom, dark) else {
         return Ok(());
     };
+    if let Some(id) = choice
+        .strip_prefix("native")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        if (FIRST..=LAST).contains(&id) {
+            return invoke_id(owner, screen, &cm, id);
+        }
+    }
     if let Some(items) = &selected {
+        if matches!(choice.as_str(), "app:newtab" | "app:newwindow") {
+            let path = shell_string(
+                items
+                    .GetItemAt(0)?
+                    .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?,
+            );
+            if choice == "app:newtab" {
+                return crate::with(|a| a.add(path))
+                    .unwrap_or_else(|| Err(windows::Win32::Foundation::E_UNEXPECTED.into()));
+            }
+            std::process::Command::new(std::env::current_exe()?)
+                .arg(path)
+                .spawn()?;
+            return Ok(());
+        }
         if choice == "locate" {
             let item = items.GetItemAt(0)?;
             let p = SHGetIDListFromObject(&item)?;
@@ -626,6 +1009,9 @@ unsafe fn run(
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|i| extensions.get(i))
         {
+            if let Ok(site) = cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>() {
+                let _ = site.SetSite(&view);
+            }
             if rows
                 .iter()
                 .any(|r| r.id == choice && r.title == "Сжать до...")
@@ -732,7 +1118,7 @@ unsafe fn run(
             .strip_prefix("shell")
             .and_then(|s| s.parse::<u8>().ok());
         if rank == Some(102) {
-            return view.cast::<IFolderView2>()?.DoRename();
+            return crate::commands::rename(owner, &view.cast::<IFolderView2>()?);
         }
         let full = query()?;
         full.into_iter()
@@ -753,7 +1139,14 @@ unsafe fn run(
             if info.hSubMenu.is_invalid() {
                 info.wID
             } else {
-                track(owner, screen, &cm, info.hSubMenu, pos)
+                let children = submenu_rows(&cm, info.hSubMenu, pos, None, 0);
+                if children.is_empty() {
+                    track(owner, screen, &cm, info.hSubMenu, pos)
+                } else {
+                    popup::show(owner, screen, &children, &[], dark)
+                        .and_then(|id| id.strip_prefix("native")?.parse().ok())
+                        .unwrap_or(0)
+                }
             }
         }
     };
@@ -766,7 +1159,7 @@ unsafe fn run(
                 .iter()
                 .any(|r| r.id == choice && r.title == "Переим."))
     {
-        return view.cast::<IFolderView2>()?.DoRename();
+        return crate::commands::rename(owner, &view.cast::<IFolderView2>()?);
     }
     invoke_id(owner, screen, &cm, id)
 }

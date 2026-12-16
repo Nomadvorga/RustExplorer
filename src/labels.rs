@@ -7,6 +7,15 @@ use windows::Win32::Graphics::{
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum Face {
+    #[default]
+    Standard,
+    Home,
+    Centered,
+    Symbol,
+}
+
 pub struct Label {
     rect: RECT,
     value: Vec<u16>,
@@ -14,6 +23,8 @@ pub struct Label {
     size: i32,
     bold: bool,
     ellipsis: bool,
+    face: Face,
+    opacity: u8,
 }
 
 impl Label {
@@ -25,10 +36,29 @@ impl Label {
             size,
             bold,
             ellipsis: true,
+            face: Face::Standard,
+            opacity: 255,
         }
     }
 
     pub fn clipped(mut self) -> Self {
+        self.ellipsis = false;
+        self
+    }
+
+    pub fn home(mut self, opacity: u8) -> Self {
+        self.face = Face::Home;
+        self.opacity = opacity;
+        self
+    }
+
+    pub fn centered(mut self) -> Self {
+        self.face = Face::Centered;
+        self
+    }
+
+    pub fn symbol(mut self) -> Self {
+        self.face = Face::Symbol;
         self.ellipsis = false;
         self
     }
@@ -39,7 +69,7 @@ pub struct Renderer {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     stroke: ID2D1StrokeStyle,
-    formats: std::collections::HashMap<(i32, bool, bool), IDWriteTextFormat>,
+    formats: std::collections::HashMap<(i32, bool, bool, Face), IDWriteTextFormat>,
     widths: std::collections::HashMap<String, f32>,
     measured_size: i32,
 }
@@ -85,13 +115,20 @@ impl Renderer {
         size: i32,
         bold: bool,
         ellipsis: bool,
+        face: Face,
     ) -> Result<&IDWriteTextFormat> {
-        let key = (size, bold, ellipsis);
+        let key = (size, bold, ellipsis, face);
         if let std::collections::hash_map::Entry::Vacant(entry) = self.formats.entry(key) {
             let format = self.factory.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
+                match face {
+                    Face::Standard => w!("Segoe UI Variable Text"),
+                    Face::Symbol => w!("Segoe Fluent Icons"),
+                    _ => w!("Segoe UI Variable"),
+                },
                 None,
-                if bold {
+                if bold && face == Face::Centered {
+                    DWRITE_FONT_WEIGHT_BOLD
+                } else if bold {
                     DWRITE_FONT_WEIGHT_SEMI_BOLD
                 } else {
                     DWRITE_FONT_WEIGHT_NORMAL
@@ -102,6 +139,9 @@ impl Renderer {
                 w!("ru-RU"),
             )?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            if matches!(face, Face::Centered | Face::Symbol) {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            }
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             if ellipsis {
                 let sign = self.factory.CreateEllipsisTrimmingSign(&format)?;
@@ -126,7 +166,7 @@ impl Renderer {
         if let Some(width) = self.widths.get(value) {
             return Ok(*width);
         }
-        let format = self.format(size, false, false)?.clone();
+        let format = self.format(size, false, false, Face::Standard)?.clone();
         let layout = self.factory.CreateTextLayout(
             &value.encode_utf16().collect::<Vec<_>>(),
             &format,
@@ -161,7 +201,7 @@ impl Renderer {
         icons: &[CommandIcon],
     ) -> Result<()> {
         for label in labels {
-            self.format(label.size, label.bold, label.ellipsis)?;
+            self.format(label.size, label.bold, label.ellipsis, label.face)?;
         }
         self.target.BindDC(dc, &bounds)?;
         self.target.BeginDraw();
@@ -171,9 +211,10 @@ impl Renderer {
         for label in labels {
             let r = label.rect;
             self.color(label.color);
+            self.brush.SetOpacity(label.opacity as f32 / 255.);
             self.target.DrawText(
                 &label.value,
-                &self.formats[&(label.size, label.bold, label.ellipsis)],
+                &self.formats[&(label.size, label.bold, label.ellipsis, label.face)],
                 &D2D_RECT_F {
                     left: r.left as f32,
                     top: r.top as f32,
@@ -185,6 +226,7 @@ impl Renderer {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+        self.brush.SetOpacity(1.);
         self.target.EndDraw(None, None)
     }
 }
@@ -206,13 +248,15 @@ pub unsafe fn draw(
         icon.fallback(dc);
     }
     for l in labels {
+        let mut rect = l.rect;
+        OffsetRect(&mut rect, bounds.left, bounds.top);
         paint::text(
             dc,
-            l.rect,
+            rect,
             &String::from_utf16_lossy(&l.value),
             l.color,
             l.size,
-            false,
+            l.face == Face::Symbol,
             l.bold,
         );
     }
