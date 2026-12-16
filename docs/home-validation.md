@@ -61,8 +61,10 @@ Release-сборка 0.1.3 прошла. Изолированный `home-final-
 
 На итоговом EXE выполнены шесть пар запусков по 500 файлов без параллельных GUI-проверок: медиана Explorer 1085.13 мс, RustExplorer 259.62 мс, отношение 4.18×. [Все пары и SHA256 сборки](benchmark-0.1.3.md) сохранены отдельно вместе с предыдущим промежуточным замером. Команда и ограничения метода приведены в [README](../README.md#измерение-запуска). Этот benchmark измеряет обнаружение имён файлов через UI Automation, а не сходство «Главной» или длительность её анимаций.
 
-- [ ] Подготовить `RustExplorer.exe` и файл SHA256, вычисленный по этому же артефакту через `Get-FileHash -Algorithm SHA256`. Проверить версию, тег и состав вложений выпуска.
-- [ ] После публикации выполнить `gh release view --repo Nomadvorga/RustExplorer --json tagName,isDraft,isPrerelease,assets,url` без тега и проверить, что latest указывает на стабильный выпуск 0.1.3.
-- [ ] Скачать EXE и SHA256 в отдельную папку через `gh release download --repo Nomadvorga/RustExplorer --dir <папка>`. Сравнить хеш скачанного EXE с опубликованной суммой и локальным артефактом.
+- [x] Подготовить `RustExplorer.exe` и файл SHA256, вычисленный по этому же артефакту через `Get-FileHash -Algorithm SHA256`. Проверить версию, тег и состав вложений выпуска.
+- [x] После публикации выполнить `gh release view --repo Nomadvorga/RustExplorer --json tagName,isDraft,isPrerelease,assets,url` без тега и проверить, что latest указывает на стабильный выпуск 0.1.3.
+- [x] Скачать EXE и SHA256 в отдельную папку через `gh release download --repo Nomadvorga/RustExplorer --dir <папка>`. Сравнить хеш скачанного EXE с опубликованной суммой и локальным артефактом.
 - [ ] Проверить ссылку `https://github.com/Nomadvorga/RustExplorer/releases/latest/download/RustExplorer.exe` из README, включая совпадение SHA256 загруженного по ней файла.
-- [ ] После завершения проверок обновить статусы в README, CHANGELOG и этом протоколе по фактическим результатам.
+- [x] После завершения проверок обновить статусы в README, CHANGELOG и этом протоколе по фактическим результатам.
+
+Выпуск [v0.1.3](https://github.com/Nomadvorga/RustExplorer/releases/tag/v0.1.3) опубликован для коммита `a84b7a87c94116033a50f0a5ba755a0548a09b64`. API `releases/latest` подтвердил тег, отсутствие флагов draft/prerelease и оба вложения. EXE скачан через `gh release download v0.1.3` вместе с суммой, затем независимо через `gh release download` без тега; в обоих случаях SHA256 совпал с итоговым артефактом выше. Прямая веб-ссылка из README отдельно не проверена; репозиторий приватный и требует доступа.
