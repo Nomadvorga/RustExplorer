@@ -36,6 +36,12 @@ public static class OleInput {
     [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
     [DllImport("user32")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32")] static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
+    [DllImport("user32")] static extern IntPtr SendMessage(IntPtr window,uint message,IntPtr w,IntPtr l);
+    [DllImport("user32")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32")] static extern uint GetMenuItemID(IntPtr menu,int position);
+    [DllImport("user32")] static extern uint GetMenuState(IntPtr menu,uint position,uint flags);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetMenuString(IntPtr menu,uint position,StringBuilder text,int length,uint flags);
+    [DllImport("user32")] static extern bool GetMenuItemRect(IntPtr window,IntPtr menu,uint position,out Rect rect);
     [DllImport("kernel32")] static extern uint GetCurrentThreadId();
     [DllImport("user32")] static extern IntPtr GetThreadDesktop(uint thread);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle,int index,StringBuilder buffer,int size,out int needed);
@@ -83,22 +89,61 @@ public static class OleInput {
         Thread.Sleep(150);
     }
     public static void Drag(IntPtr source,IntPtr target,int sx,int sy,int tx,int ty,int modifier,bool cancel) {
+        Drag(source,target,sx,sy,tx,ty,modifier,cancel,false);
+    }
+    public static void Drag(IntPtr source,IntPtr target,int sx,int sy,int tx,int ty,int modifier,bool cancel,bool right) {
         RequireIdle();Activate(source);
         if(RootAt(sx,sy)!=source||RootAt(tx,ty)!=target)throw new InvalidOperationException("Drag endpoints must be inside the two identified owned windows: source="+source+" at "+sx+","+sy+" actual="+RootAt(sx,sy)+" "+Class(RootAt(sx,sy))+" bounds="+Bounds(source)+"; target="+target+" at "+tx+","+ty+" actual="+RootAt(tx,ty)+" "+Class(RootAt(tx,ty))+" bounds="+Bounds(target));
         Move(sx,sy);Thread.Sleep(70);
         bool held=false;
         try {
             if(modifier!=0)Key(modifier,true);
-            MouseEvent(2);held=true;Thread.Sleep(100);
+            MouseEvent(right?8u:2u);held=true;Thread.Sleep(100);
             for(int step=1;step<=24;step++){Move(sx+(tx-sx)*step/24,sy+(ty-sy)*step/24);Thread.Sleep(20);}
             Thread.Sleep(200);
             if(RootAt(tx,ty)!=target){Tap(27);throw new InvalidOperationException("Another window covered the owned drop destination");}
             if(cancel){Tap(27);Thread.Sleep(80);}
-            MouseEvent(4);held=false;Thread.Sleep(160);
+            MouseEvent(right?16u:4u);held=false;Thread.Sleep(160);
         } finally {
-            if(held){Tap(27);MouseEvent(4);}
+            if(held){Tap(27);MouseEvent(right?16u:4u);}
             if(modifier!=0)Key(modifier,false);
         }
+    }
+    public sealed class MenuEntry {
+        public int Position; public uint Id; public string Text; public bool Enabled,Separator;
+    }
+    public static IntPtr NativePopup(int firstProcess,int secondProcess) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((window,p)=>{
+            int process=Process(window);
+            if((process==firstProcess||process==secondProcess)&&IsWindowVisible(window)&&Class(window)=="#32768") { found=window;return false; }
+            return true;
+        },IntPtr.Zero);
+        return found;
+    }
+    public static MenuEntry[] MenuEntries(IntPtr popup) {
+        if(!IsWindow(popup)||Class(popup)!="#32768")throw new InvalidOperationException("A native popup is required");
+        var menu=SendMessage(popup,0x1e1,IntPtr.Zero,IntPtr.Zero);
+        var entries=new List<MenuEntry>();
+        for(int index=0;index<GetMenuItemCount(menu);index++){
+            var text=new StringBuilder(1024);GetMenuString(menu,(uint)index,text,text.Capacity,0x400);
+            uint state=GetMenuState(menu,(uint)index,0x400);
+            entries.Add(new MenuEntry{Position=index,Id=GetMenuItemID(menu,index),Text=text.ToString(),Enabled=(state&3)==0,Separator=(state&0x800)!=0});
+        }
+        return entries.ToArray();
+    }
+    public static void ChooseMenu(IntPtr popup,int firstProcess,int secondProcess,int position) {
+        RequireIdle();
+        int process=Process(popup);
+        if(!IsWindow(popup)||!IsWindowVisible(popup)||Class(popup)!="#32768"||(process!=firstProcess&&process!=secondProcess))throw new InvalidOperationException("The popup must belong to an identified owned process");
+        var entries=MenuEntries(popup);
+        if(position<0||position>=entries.Length||!entries[position].Enabled||entries[position].Separator)throw new InvalidOperationException("The observed menu choice is unavailable");
+        var menu=SendMessage(popup,0x1e1,IntPtr.Zero,IntPtr.Zero);Rect rect;
+        if(!GetMenuItemRect(IntPtr.Zero,menu,(uint)position,out rect))throw new InvalidOperationException("Cannot locate the actual native menu item");
+        int x=(rect.Left+rect.Right)/2,y=(rect.Top+rect.Bottom)/2;
+        if(RootAt(x,y)!=popup)throw new InvalidOperationException("Another window covered the owned native menu");
+        Move(x,y);Thread.Sleep(80);MouseEvent(2);
+        try { Thread.Sleep(80); } finally { MouseEvent(4); }
     }
     public static void Capture(IntPtr owner,string path) {
         var rect=Bounds(owner);

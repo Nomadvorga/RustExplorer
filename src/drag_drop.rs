@@ -32,12 +32,35 @@ pub unsafe fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
         ids.0.push(id);
     }
     let children: Vec<_> = ids.0.iter().map(|id| id.cast_const()).collect();
-    // Absolute child PIDLs are relative to the desktop, including a selection
-    // of search results whose files belong to different directories.
-    let data: IDataObject = SHCreateDataObject(None, Some(&children), None::<&IDataObject>)?;
-    // The generic Shell object provides CIDA but does not render CF_HDROP.
-    // Supply the real Unicode paths as well for applications that accept file
-    // drops without understanding Shell ID lists.
+    // The filesystem folder supplies the native data object, including the
+    // formats Windows uses to offer shortcut creation on a right-button drop.
+    // Absolute PIDLs remain desktop-relative for a cross-folder selection.
+    let native = if paths.iter().all(|path| path.parent() == paths[0].parent()) {
+        SHBindToParent::<IShellFolder>(children[0], None).and_then(|parent| {
+            let relative: Vec<_> = children
+                .iter()
+                .map(|id| ILFindLastID(*id).cast_const())
+                .collect();
+            parent.GetUIObjectOf::<IDataObject>(HWND::default(), &relative, None)
+        })
+    } else {
+        SHGetDesktopFolder()?.GetUIObjectOf::<IDataObject>(HWND::default(), &children, None)
+    };
+    let data =
+        native.or_else(|_| SHCreateDataObject(None, Some(&children), None::<&IDataObject>))?;
+    let format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    };
+    if data.QueryGetData(&format).is_ok() {
+        return Ok(data);
+    }
+    // The generic fallback provides CIDA but does not render CF_HDROP.
+    // Supply Unicode paths for applications that accept file drops without
+    // understanding Shell ID lists.
     let mut names = Vec::new();
     for path in paths {
         names.extend(path.as_os_str().encode_wide());
@@ -72,13 +95,6 @@ pub unsafe fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
         names.len(),
     );
     let _ = GlobalUnlock(storage);
-    let format = FORMATETC {
-        cfFormat: CF_HDROP.0,
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-        ..Default::default()
-    };
     let mut medium = STGMEDIUM {
         tymed: TYMED_HGLOBAL.0 as u32,
         u: STGMEDIUM_0 { hGlobal: storage },
@@ -92,12 +108,14 @@ pub unsafe fn data_object(paths: &[PathBuf]) -> Result<IDataObject> {
 }
 
 #[implement(IDropSource)]
-struct Source;
+struct Source {
+    button: MODIFIERKEYS_FLAGS,
+}
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
         if escape.as_bool() {
             DRAGDROP_S_CANCEL
-        } else if !keys.contains(MK_LBUTTON) {
+        } else if !keys.contains(self.button) {
             DRAGDROP_S_DROP
         } else {
             S_OK
@@ -108,15 +126,23 @@ impl IDropSource_Impl for Source_Impl {
     }
 }
 
-pub unsafe fn begin(owner: HWND, paths: &[PathBuf], point: POINT) -> Result<DROPEFFECT> {
-    crate::diagnostics::trace(format!("Files: drag source begin {paths:?}"));
+pub unsafe fn begin(
+    owner: HWND,
+    paths: &[PathBuf],
+    point: POINT,
+    right: bool,
+) -> Result<DROPEFFECT> {
+    crate::diagnostics::trace(format!("Files: drag source begin right={right} {paths:?}"));
     let data = data_object(paths)?;
     if let Ok(helper) =
         CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
     {
         let _ = helper.InitializeFromWindow(Some(owner), Some(&point), &data);
     }
-    let source: IDropSource = Source.into();
+    let source: IDropSource = Source {
+        button: if right { MK_RBUTTON } else { MK_LBUTTON },
+    }
+    .into();
     let mut effect = DROPEFFECT_NONE;
     let result = DoDragDrop(
         &data,
@@ -138,6 +164,7 @@ pub unsafe fn begin(owner: HWND, paths: &[PathBuf], point: POINT) -> Result<DROP
 struct Active {
     path: PathBuf,
     target: IDropTarget,
+    keys: MODIFIERKEYS_FLAGS,
 }
 #[implement(IDropTarget)]
 struct Target {
@@ -148,6 +175,15 @@ struct Target {
     helper: Option<IDropTargetHelper>,
 }
 impl Target {
+    unsafe fn destination(&self, point: &POINTL) -> Option<PathBuf> {
+        (self.resolve)(
+            self.owner,
+            POINT {
+                x: point.x,
+                y: point.y,
+            },
+        )
+    }
     unsafe fn over(
         &self,
         keys: MODIFIERKEYS_FLAGS,
@@ -157,19 +193,14 @@ impl Target {
         if effect.is_null() {
             return Err(Error::from_hresult(E_POINTER));
         }
-        let path = (self.resolve)(
-            self.owner,
-            POINT {
-                x: point.x,
-                y: point.y,
-            },
-        );
+        let path = self.destination(point);
         // Shell handlers may run modal loops. Never hold a RefCell or App borrow
         // while calling one, so synchronous messages can safely enter the host.
         let previous = self.active.borrow_mut().take();
-        if let Some(active) = previous {
+        if let Some(mut active) = previous {
             if path.as_ref() == Some(&active.path) {
                 let result = active.target.DragOver(keys, *point, effect);
+                active.keys = keys;
                 *self.active.borrow_mut() = Some(active);
                 return result;
             }
@@ -184,7 +215,7 @@ impl Target {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
         let target: IDropTarget = item.BindToHandler(None, &BHID_SFUIObject)?;
         target.DragEnter(&data, keys, *point, effect)?;
-        *self.active.borrow_mut() = Some(Active { path, target });
+        *self.active.borrow_mut() = Some(Active { path, target, keys });
         Ok(())
     }
     unsafe fn leave(&self) {
@@ -267,10 +298,27 @@ impl IDropTarget_Impl for Target_Impl {
             if effect.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
             }
-            if let Err(error) = self.over(keys, point, effect) {
-                *effect = DROPEFFECT_NONE;
-                self.leave();
-                return Err(error);
+            let destination = self.destination(point);
+            let (same_folder, buttons) =
+                self.active
+                    .borrow()
+                    .as_ref()
+                    .map_or((false, MODIFIERKEYS_FLAGS(0)), |active| {
+                        (
+                            destination.as_ref() == Some(&active.path),
+                            active.keys & (MK_LBUTTON | MK_RBUTTON),
+                        )
+                    });
+            // Drop arrives after releasing the button. A synthetic DragOver at
+            // this point erases the Shell handler's right-drag state and skips
+            // its Copy/Move/Link menu. Revalidate the destination without
+            // replaying movement for an unchanged folder.
+            if !same_folder {
+                if let Err(error) = self.over(keys | buttons, point, effect) {
+                    *effect = DROPEFFECT_NONE;
+                    self.leave();
+                    return Err(error);
+                }
             }
             let active = self.active.borrow_mut().take();
             self.data.borrow_mut().take();
@@ -517,17 +565,26 @@ mod tests {
     }
     #[test]
     fn source_requires_button_release_and_escape_cancels() {
-        let source: IDropSource = Source.into();
-        unsafe {
-            assert_eq!(source.QueryContinueDrag(false, MK_LBUTTON), S_OK);
-            assert_eq!(
-                source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)),
-                DRAGDROP_S_DROP
-            );
-            assert_eq!(
-                source.QueryContinueDrag(true, MK_LBUTTON),
-                DRAGDROP_S_CANCEL
-            );
+        for button in [MK_LBUTTON, MK_RBUTTON] {
+            let source: IDropSource = Source { button }.into();
+            unsafe {
+                assert_eq!(source.QueryContinueDrag(false, button), S_OK);
+                assert_eq!(
+                    source.QueryContinueDrag(false, MK_LBUTTON | MK_RBUTTON),
+                    S_OK
+                );
+                assert_eq!(
+                    source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)),
+                    DRAGDROP_S_DROP
+                );
+                let other = if button == MK_LBUTTON {
+                    MK_RBUTTON
+                } else {
+                    MK_LBUTTON
+                };
+                assert_eq!(source.QueryContinueDrag(false, other), DRAGDROP_S_DROP);
+                assert_eq!(source.QueryContinueDrag(true, button), DRAGDROP_S_CANCEL);
+            }
         }
     }
 }

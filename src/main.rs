@@ -248,9 +248,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     return;
                 }
                 if a.on_files() {
-                    if let Some(paths) = a.files_move(p) {
+                    if let Some((paths, right)) = a.files_move(p) {
                         if !paths.is_empty() {
-                            transfer = Some((paths, p));
+                            transfer = Some((paths, p, right));
                         }
                         return;
                     }
@@ -317,10 +317,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     a.redraw_hover(previous_mouse);
                 }
             });
-            if let Some((paths, point)) = transfer {
+            if let Some((paths, point, right)) = transfer {
                 ReleaseCapture();
                 // DoDragDrop pumps messages and must run after releasing App.
-                if let Err(error) = drag_drop::begin(h, &paths, point) {
+                if let Err(error) = drag_drop::begin(h, &paths, point, right) {
                     diagnostics::trace(format!("Files: drag failed: {error}"));
                     with(|a| a.error(&error.to_string()));
                 }
@@ -381,12 +381,32 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             });
             return LRESULT(1);
         }
+        WM_RBUTTONDOWN => {
+            if with(|a| {
+                if !a.on_files() {
+                    return false;
+                }
+                a.end_edit();
+                a.hide_tip();
+                a.files_press_right(pt(l))
+            }) == Some(true)
+            {
+                return zero;
+            }
+        }
         WM_RBUTTONUP => {
             let p = pt(l);
+            let gesture = with(|a| a.on_files() && a.files_release()) == Some(true);
+            if gesture {
+                ReleaseCapture();
+            }
             if let Some(Some(id)) =
                 with(|a| (a.on_files() && inside(a.body(), p)).then(|| a.hit(p)))
             {
                 files::menu(h, p, &id);
+                return zero;
+            }
+            if gesture {
                 return zero;
             }
             if let Some(Some(id)) =

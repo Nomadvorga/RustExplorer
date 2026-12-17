@@ -336,7 +336,31 @@ impl App {
         InvalidateRect(Some(self.h), Some(&self.body()), false);
         true
     }
-    pub unsafe fn files_move(&mut self, point: POINT) -> Option<Vec<PathBuf>> {
+    pub unsafe fn files_press_right(&mut self, point: POINT) -> bool {
+        if !self.on_files() || !inside(self.body(), point) {
+            return false;
+        }
+        let Some(index) = self
+            .hit(point)
+            .strip_prefix("file:item:")
+            .and_then(|n| n.parse().ok())
+        else {
+            return false;
+        };
+        let files = self.tabs[self.index].files.as_mut().unwrap();
+        files
+            .input
+            .press_right(&mut files.page, point, index, files.model.entries.len());
+        self.focus_area = FocusArea::Files;
+        self.mouse = point;
+        self.pressed = "file:gesture".into();
+        SetFocus(Some(self.h));
+        SetCapture(self.h);
+        self.tick();
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+        true
+    }
+    pub unsafe fn files_move(&mut self, point: POINT) -> Option<(Vec<PathBuf>, bool)> {
         let Some(files) = self.tabs[self.index].files.as_mut() else {
             return None;
         };
@@ -353,19 +377,19 @@ impl App {
             ),
             files.model.entries.len(),
         ) {
-            input::Movement::Transfer => {
+            input::Movement::Transfer { right } => {
                 let paths = files.paths();
                 self.pressed.clear();
                 KillTimer(Some(self.h), 12);
                 PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
-                Some(paths)
+                Some((paths, right))
             }
             input::Movement::Changed => {
                 self.tick();
                 InvalidateRect(Some(self.h), Some(&self.body()), false);
-                Some(Vec::new())
+                Some((Vec::new(), false))
             }
-            input::Movement::Idle => Some(Vec::new()),
+            input::Movement::Idle => Some((Vec::new(), false)),
         }
     }
     pub unsafe fn files_auto_scroll(&mut self) {

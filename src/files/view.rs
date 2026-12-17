@@ -1257,13 +1257,42 @@ mod tests {
         ));
         assert!(matches!(
             gesture.move_to(&mut page, POINT { x: 70, y: 80 }, (4, 4), 100),
-            Movement::Transfer
+            Movement::Transfer { right: false }
         ));
         assert_eq!(page.selected, BTreeSet::from([2, 5, 8]));
         assert!(!gesture.finish(&mut page, 100));
         gesture.press(&mut page, point, Some(5), false, false, 100);
         gesture.finish(&mut page, 100);
         assert_eq!(page.selected, BTreeSet::from([5]));
+    }
+    #[test]
+    fn right_click_and_right_drag_keep_the_selected_group() {
+        use super::super::input::{Input, Movement};
+        let mut page = Page::default();
+        page.selected = BTreeSet::from([2, 5, 8]);
+        let mut gesture = Input::default();
+        let start = POINT { x: 40, y: 60 };
+        gesture.press_right(&mut page, start, 5, 100);
+        assert!(matches!(
+            gesture.move_to(&mut page, POINT { x: 42, y: 61 }, (4, 4), 100),
+            Movement::Idle
+        ));
+        assert!(gesture.finish(&mut page, 100));
+        assert_eq!(page.selected, BTreeSet::from([2, 5, 8]));
+
+        gesture.press_right(&mut page, start, 5, 100);
+        assert!(matches!(
+            gesture.move_to(&mut page, POINT { x: 70, y: 80 }, (4, 4), 100),
+            Movement::Transfer { right: true }
+        ));
+        assert_eq!(page.selected, BTreeSet::from([2, 5, 8]));
+        assert!(!gesture.finish(&mut page, 100));
+
+        gesture.press_right(&mut page, start, 9, 100);
+        assert_eq!(page.selected, BTreeSet::from([9]));
+        gesture.cancel();
+        assert!(!gesture.finish(&mut page, 100));
+        assert_eq!(page.selected, BTreeSet::from([9]));
     }
     #[test]
     fn list_rectangles_follow_horizontal_scroll_and_exclude_column_gaps() {

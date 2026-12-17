@@ -10,6 +10,7 @@ pub enum Gesture {
         ctrl: bool,
         shift: bool,
         defer: bool,
+        right: bool,
     },
     Rectangle {
         start: POINT,
@@ -27,7 +28,7 @@ pub struct Input {
 pub enum Movement {
     Idle,
     Changed,
-    Transfer,
+    Transfer { right: bool },
 }
 
 impl Input {
@@ -51,6 +52,7 @@ impl Input {
                 ctrl,
                 shift,
                 defer,
+                right: false,
             }
         } else {
             let original = page.selected.clone();
@@ -66,6 +68,21 @@ impl Input {
                 shift,
                 moved: false,
             }
+        });
+    }
+    pub fn press_right(&mut self, page: &mut Page, point: POINT, index: usize, count: usize) {
+        // A context click on an existing selection keeps the complete group.
+        // Right-dragging that group must transfer exactly the same paths.
+        if !page.selected.contains(&index) {
+            page.click(Some(index), false, false, count);
+        }
+        self.gesture = Some(Gesture::Item {
+            start: point,
+            index,
+            ctrl: false,
+            shift: false,
+            defer: false,
+            right: true,
         });
     }
     pub fn move_to(
@@ -84,6 +101,7 @@ impl Input {
                 index,
                 ctrl,
                 shift,
+                right,
                 ..
             } => {
                 if (point.x - start.x).abs() < threshold.0
@@ -94,8 +112,9 @@ impl Input {
                 if !page.selected.contains(index) {
                     page.click(Some(*index), *ctrl, *shift, count);
                 }
+                let right = *right;
                 self.gesture = None;
-                Movement::Transfer
+                Movement::Transfer { right }
             }
             Gesture::Rectangle {
                 start,
