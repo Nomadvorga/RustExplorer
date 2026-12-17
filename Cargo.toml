@@ -1,6 +1,6 @@
 [package]
 name="RustExplorer"
-version="0.1.4+1"
+version="0.1.4+2"
 edition="2021"
 [dependencies]
 resvg={version="0.51",default-features=false}

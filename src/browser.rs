@@ -314,51 +314,15 @@ impl Browser {
     }
 
     pub unsafe fn zoom(&self, delta: i16) -> Result<()> {
-        // Explorer traverses layouts before switching to proportional icon steps.
-        const LAYOUTS: [(FOLDERVIEWMODE, i32); 4] = [
-            (FVM_CONTENT, 32),
-            (FVM_TILE, 48),
-            (FVM_DETAILS, 16),
-            (FVM_LIST, 16),
-        ];
-        const SIZES: &[i32] = &[
-            16, 18, 20, 22, 23, 25, 27, 29, 31, 33, 35, 38, 41, 44, 47, 50, 54, 58, 62, 67, 72, 77,
-            83, 89, 95, 102, 110, 118, 126, 136, 145, 156, 168, 180, 193, 207, 223, 239, 256,
-        ];
         let view = self.inner.GetCurrentView::<IFolderView2>()?;
         let (mut mode, mut size) = (FVM_AUTO, 0);
         view.GetViewModeAndIconSize(&mut mode, &mut size)?;
-        let up = delta > 0;
-        let next = if let Some(index) = LAYOUTS.iter().position(|(m, _)| *m == mode) {
-            if up {
-                LAYOUTS
-                    .get(index + 1)
-                    .copied()
-                    .unwrap_or((FVM_SMALLICON, 16))
-            } else {
-                LAYOUTS[index.saturating_sub(1)]
-            }
-        } else {
-            let size = if up {
-                SIZES.iter().copied().find(|&v| v > size).unwrap_or(256)
-            } else if size <= 20 {
-                size - 1
-            } else {
-                SIZES
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&v| v < size)
-                    .unwrap_or(16)
-            };
-            match size {
-                ..=15 => (FVM_LIST, 16),
-                16..=31 => (FVM_SMALLICON, size),
-                _ => (FVM_ICON, size),
-            }
-        };
-        if delta != 0 && next != (mode, size) {
-            view.SetViewModeAndIconSize(next.0, next.1)?;
+        let next = crate::folder_view::zoom(
+            crate::folder_view::Setting { mode: mode.0, size },
+            delta as i32,
+        );
+        if next.mode != mode.0 || next.size != size {
+            view.SetViewModeAndIconSize(FOLDERVIEWMODE(next.mode), next.size)?;
         }
         Ok(())
     }

@@ -13,6 +13,163 @@ pub struct Setting {
     pub size: i32,
 }
 
+// Measured with Explorer's IFolderView2 on Windows 11 build 26340. These are
+// input bucket boundaries, not a list of interchangeable icon presets: e.g.
+// the 48px preset belongs to the 47px bucket and zooms down to 44, not 47.
+// Every integer size 16..=256 was checked in both directions. A wheel message
+// advances one step regardless of its magnitude (including partial detents).
+const ICON_ZOOM: &[(i32, i32, i32)] = &[
+    (16, 18, 16),
+    (18, 20, 17),
+    (19, 20, 18),
+    (20, 22, 19),
+    (21, 23, 20),
+    (23, 25, 22),
+    (24, 26, 23),
+    (25, 27, 23),
+    (26, 28, 24),
+    (27, 29, 25),
+    (28, 30, 26),
+    (29, 31, 27),
+    (30, 32, 28),
+    (31, 33, 29),
+    (32, 34, 30),
+    (33, 35, 31),
+    (34, 37, 32),
+    (35, 38, 33),
+    (37, 39, 34),
+    (38, 41, 35),
+    (39, 42, 37),
+    (41, 44, 38),
+    (42, 45, 39),
+    (44, 47, 41),
+    (45, 49, 42),
+    (47, 50, 44),
+    (49, 52, 45),
+    (50, 54, 47),
+    (52, 56, 49),
+    (54, 58, 50),
+    (56, 60, 52),
+    (58, 62, 54),
+    (60, 64, 56),
+    (62, 67, 58),
+    (64, 69, 60),
+    (67, 72, 62),
+    (69, 74, 64),
+    (72, 77, 67),
+    (74, 80, 69),
+    (77, 83, 72),
+    (80, 86, 74),
+    (83, 89, 77),
+    (86, 92, 80),
+    (89, 95, 83),
+    (92, 99, 86),
+    (95, 102, 89),
+    (99, 106, 92),
+    (102, 110, 95),
+    (106, 114, 99),
+    (110, 118, 102),
+    (114, 122, 106),
+    (118, 126, 110),
+    (122, 131, 114),
+    (126, 136, 118),
+    (131, 140, 122),
+    (136, 145, 126),
+    (140, 151, 131),
+    (145, 156, 136),
+    (151, 162, 140),
+    (156, 168, 145),
+    (162, 174, 151),
+    (168, 180, 156),
+    (174, 186, 162),
+    (180, 193, 168),
+    (186, 200, 174),
+    (193, 207, 180),
+    (200, 215, 186),
+    (207, 223, 193),
+    (215, 231, 200),
+    (223, 239, 207),
+    (231, 248, 215),
+    (239, 256, 223),
+    (248, 256, 231),
+    (256, 256, 239),
+];
+
+pub fn zoom(value: Setting, delta: i32) -> Setting {
+    const LAYOUTS: [Setting; 4] = [
+        Setting { mode: 8, size: 32 },
+        Setting { mode: 6, size: 48 },
+        Setting { mode: 4, size: 16 },
+        Setting { mode: 3, size: 16 },
+    ];
+    let up = delta > 0;
+    if let Some(index) = LAYOUTS.iter().position(|v| v.mode == value.mode) {
+        return if up {
+            LAYOUTS
+                .get(index + 1)
+                .copied()
+                .unwrap_or(Setting { mode: 2, size: 16 })
+        } else {
+            LAYOUTS[index.saturating_sub(1)]
+        };
+    }
+    let size = value.size.clamp(16, 256);
+    if !up && size == 16 {
+        return Setting { mode: 3, size: 16 };
+    }
+    let index = ICON_ZOOM.partition_point(|v| v.0 <= size).saturating_sub(1);
+    let size = if up {
+        ICON_ZOOM[index].1
+    } else {
+        ICON_ZOOM[index].2
+    };
+    Setting {
+        mode: if size <= 32 { 2 } else { 1 },
+        size,
+    }
+}
+
+// UIA selection bounds measured independently of the cell pitch at 96 DPI.
+// Interpolate imported non-preset sizes; all ordinary wheel stops and menu
+// presets have their own measured entry. Text contributes to the height only.
+pub fn icon_item_width(size: i32) -> i32 {
+    const WIDTHS: &[(i32, i32)] = &[
+        (33, 74),
+        (62, 74),
+        (67, 75),
+        (72, 80),
+        (77, 85),
+        (83, 92),
+        (89, 98),
+        (95, 104),
+        (96, 105),
+        (102, 111),
+        (110, 120),
+        (118, 128),
+        (126, 136),
+        (136, 147),
+        (145, 156),
+        (156, 167),
+        (168, 180),
+        (180, 192),
+        (193, 206),
+        (207, 220),
+        (223, 237),
+        (239, 253),
+        (256, 271),
+    ];
+    let index = WIDTHS.partition_point(|v| v.0 < size);
+    if index == 0 {
+        return WIDTHS[0].1;
+    }
+    if index == WIDTHS.len() {
+        return WIDTHS[index - 1].1;
+    }
+    let (a, x) = WIDTHS[index - 1];
+    let (b, y) = WIDTHS[index];
+    x + ((size - a) * (y - x) + (b - a) / 2) / (b - a)
+}
+
 fn normalized(path: &str) -> String {
     let path = path.replace('/', "\\").to_lowercase();
     let trimmed = path.trim_end_matches('\\');
@@ -249,6 +406,71 @@ impl Current {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_zoom_traverses_layouts_and_preserves_asymmetric_presets() {
+        let layouts = [
+            Setting { mode: 8, size: 32 },
+            Setting { mode: 6, size: 48 },
+            Setting { mode: 4, size: 16 },
+            Setting { mode: 3, size: 16 },
+            Setting { mode: 2, size: 16 },
+        ];
+        for pair in layouts.windows(2) {
+            assert_eq!(zoom(pair[0], 120), pair[1]);
+            assert_eq!(zoom(pair[1], -120), pair[0]);
+        }
+        assert_eq!(zoom(layouts[0], -120), layouts[0]);
+        for (size, up, down) in [
+            (17, 18, 16),
+            (19, 20, 18),
+            (32, 34, 30),
+            (48, 50, 44),
+            (96, 102, 89),
+            (100, 106, 92),
+            (104, 110, 95),
+            (256, 256, 239),
+        ] {
+            for delta in [1, 60, 120, 240, 360] {
+                assert_eq!(
+                    zoom(
+                        Setting {
+                            mode: if size <= 32 { 2 } else { 1 },
+                            size
+                        },
+                        delta
+                    )
+                    .size,
+                    up
+                );
+                assert_eq!(
+                    zoom(
+                        Setting {
+                            mode: if size <= 32 { 2 } else { 1 },
+                            size
+                        },
+                        -delta
+                    )
+                    .size,
+                    down
+                );
+            }
+        }
+        let mut value = Setting { mode: 2, size: 16 };
+        for size in [
+            18, 20, 22, 23, 25, 27, 29, 31, 33, 35, 38, 41, 44, 47, 50, 54, 58, 62, 67, 72, 77, 83,
+            89, 95, 102, 110, 118, 126, 136, 145, 156, 168, 180, 193, 207, 223, 239, 256,
+        ] {
+            value = zoom(value, 120);
+            assert_eq!(
+                value,
+                Setting {
+                    mode: if size <= 32 { 2 } else { 1 },
+                    size
+                }
+            );
+        }
+    }
 
     #[test]
     fn folder_preferences_are_case_insensitive_and_scope_specific() {

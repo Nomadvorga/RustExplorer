@@ -1,4 +1,5 @@
-//! Arithmetic viewport: row count never affects painting or hit-test work.
+//! Cached Shell text metrics and an arithmetic viewport; steady painting and
+//! hit testing visit only the visible rows or List columns.
 use super::{media::Media, model::Entry};
 use std::{collections::BTreeSet, time::Instant};
 use windows::Win32::{
@@ -34,6 +35,14 @@ pub struct Page {
     row: i32,
     columns: usize,
     cell: i32,
+    item_width: i32,
+    rows_per_column: usize,
+    text_width: i32,
+    measured: Option<(usize, usize, i32, i32, i32)>,
+    lines: Vec<u8>,
+    row_offsets: Vec<i64>,
+    rows_measured: Option<(usize, i32, usize)>,
+    layout_measured: Option<(i32, i32, i32, i32, usize, i32, i32, i32)>,
     visible: Vec<(usize, RECT)>,
     fonts: Option<Fonts>,
     media: Media,
@@ -59,6 +68,14 @@ impl Default for Page {
             row: 24,
             columns: 1,
             cell: 0,
+            item_width: 0,
+            rows_per_column: 1,
+            text_width: 88,
+            measured: None,
+            lines: Vec::new(),
+            row_offsets: Vec::new(),
+            rows_measured: None,
+            layout_measured: None,
             visible: Vec::new(),
             fonts: None,
             media: Media::default(),
@@ -77,52 +94,157 @@ impl Page {
         (n as f32 * self.scale).round() as i32
     }
     fn layout(&mut self) {
-        self.content = self.body;
-        if self.mode == 4 {
-            self.content.top += self.px(30);
+        let signature = (
+            self.body.left,
+            self.body.top,
+            self.body.right,
+            self.body.bottom,
+            self.count,
+            self.mode,
+            self.size,
+            self.px(100),
+        );
+        if self.layout_measured == Some(signature) {
+            self.scroll = self.scroll.clamp(0., self.limit);
+            return;
         }
-        self.content.right = (self.content.right - self.px(12)).max(self.content.left + 1);
-        let width = (self.content.right - self.content.left).max(1);
-        let (cell, row) = match self.mode {
-            4 => (width, self.px(24)),
-            1 => (self.px((self.size + 30).max(96)), self.px(self.size + 48)),
-            2 => (self.px(244), self.px(28)),
-            3 => (self.px(192), self.px(30)),
-            6 => (self.px(300), self.px(64)),
-            8 => (width, self.px(68)),
-            _ => (width, self.px(24)),
-        };
-        self.columns = if matches!(self.mode, 4 | 8) {
-            1
+        self.layout_measured = Some(signature);
+        self.content = self.body;
+        self.content.left += self.px(14);
+        self.content.top += self.px(6);
+        if self.mode == 4 {
+            self.content.top += self.px(25);
+        }
+        self.row = self
+            .px(match self.mode {
+                1 => self.size + 21,
+                2 => self.size + 15,
+                3 => 33,
+                4 => 28,
+                6 => 56,
+                8 => 48,
+                _ => 28,
+            })
+            .max(1);
+        self.item_width = self.px(match self.mode {
+            1 => crate::folder_view::icon_item_width(self.size),
+            2 => 308,
+            3 => self.text_width + 52,
+            4 => 598,
+            6 => 250,
+            _ => 0,
+        });
+        if self.mode == 3 {
+            self.cell = (self.item_width + self.px(10)).max(1);
+            self.rows_per_column =
+                ((self.content.bottom - self.content.top).max(1) / self.row).max(1) as usize;
+            let extent = self.count.div_ceil(self.rows_per_column) as f64 * self.cell as f64;
+            if extent > (self.content.right - self.content.left).max(1) as f64 {
+                self.content.bottom -= self.px(17);
+                self.rows_per_column =
+                    ((self.content.bottom - self.content.top).max(1) / self.row).max(1) as usize;
+            }
+            self.columns = self.count.div_ceil(self.rows_per_column).max(1);
+            self.limit = (self.columns as f64 * self.cell as f64
+                - (self.content.right - self.content.left).max(1) as f64)
+                .max(0.);
         } else {
-            (width / cell.max(1)).max(1) as usize
-        };
-        self.cell = if self.mode == 1 {
-            width / self.columns as i32
-        } else {
-            cell.min(width)
-        };
-        self.row = row.max(1);
-        let rows = self.count.div_ceil(self.columns);
-        self.limit = (rows as f64 * self.row as f64
-            - (self.content.bottom - self.content.top).max(1) as f64)
-            .max(0.);
+            // Adding the scrollbar can remove a column. Recompute after that
+            // change rather than stretching item rectangles to fill the row.
+            for pass in 0..2 {
+                let width = (self.content.right - self.content.left).max(1);
+                let pitch = match self.mode {
+                    1 | 2 => self.item_width + self.px(1),
+                    6 => self.px(254),
+                    _ => width,
+                }
+                .max(1);
+                self.columns = if matches!(self.mode, 4 | 8) {
+                    1
+                } else {
+                    (width / pitch).max(1) as usize
+                };
+                self.cell = if self.mode == 1 {
+                    width / self.columns as i32
+                } else {
+                    pitch
+                };
+                let rows = self.count.div_ceil(self.columns);
+                let extent = if self.mode == 1 {
+                    self.measure_rows();
+                    self.row_offsets.last().copied().unwrap_or(0) as f64
+                } else {
+                    rows as f64 * self.row as f64
+                };
+                self.limit =
+                    (extent - (self.content.bottom - self.content.top).max(1) as f64).max(0.);
+                if pass == 0 && self.limit > 0. {
+                    self.content.right -= self.px(17);
+                } else {
+                    break;
+                }
+            }
+        }
         self.scroll = self.scroll.clamp(0., self.limit);
     }
+    fn measure_rows(&mut self) {
+        let signature = (self.columns, self.px(self.size + 21), self.count);
+        if self.rows_measured == Some(signature) {
+            return;
+        }
+        self.rows_measured = Some(signature);
+        self.row_offsets.clear();
+        self.row_offsets.push(0);
+        for start in (0..self.count).step_by(self.columns) {
+            let end = (start + self.columns).min(self.count);
+            let lines = self
+                .lines
+                .get(start..end)
+                .and_then(|v| v.iter().max())
+                .copied()
+                .unwrap_or(1);
+            let height = self.px(self.size + 21 + (i32::from(lines) - 1) * 15);
+            self.row_offsets
+                .push(self.row_offsets.last().copied().unwrap_or(0) + i64::from(height));
+        }
+    }
+    fn row_top(&self, row: usize) -> f64 {
+        if self.mode == 1 {
+            self.row_offsets.get(row).copied().unwrap_or(0) as f64
+        } else {
+            row as f64 * self.row as f64
+        }
+    }
     pub fn set_mode(&mut self, mode: i32, size: i32) {
-        self.mode = mode;
         self.size = size.clamp(16, 256);
+        self.mode = if matches!(mode, 1 | 2) {
+            if self.size <= 32 {
+                2
+            } else {
+                1
+            }
+        } else {
+            mode
+        };
+        self.measured = None;
+        self.lines.clear();
+        self.rows_measured = None;
+        self.layout_measured = None;
         self.layout();
         if let Some(index) = self.cursor {
             self.ensure_visible(index);
         }
     }
     pub fn zoom(&mut self, delta: i32) {
-        let step = if delta > 0 { 16 } else { -16 };
-        if self.mode != 1 {
-            self.set_mode(1, if delta > 0 { 96 } else { 48 });
-        } else {
-            self.set_mode(1, (self.size + step).clamp(32, 256));
+        let next = crate::folder_view::zoom(
+            crate::folder_view::Setting {
+                mode: self.mode,
+                size: self.size,
+            },
+            delta,
+        );
+        if (next.mode, next.size) != (self.mode, self.size) {
+            self.set_mode(next.mode, next.size);
         }
     }
     pub fn visible(&self) -> &[(usize, RECT)] {
@@ -132,19 +254,49 @@ impl Page {
         if index >= self.count {
             return None;
         }
-        let col = index % self.columns;
-        let row = index / self.columns;
-        let top = self.content.top + (row as f64 * self.row as f64 - self.scroll).round() as i32;
-        let left = self.content.left + col as i32 * self.cell;
+        let (col, row) = if self.mode == 3 {
+            (index / self.rows_per_column, index % self.rows_per_column)
+        } else {
+            (index % self.columns, index / self.columns)
+        };
+        let top = self.content.top
+            + (self.row_top(row) - if self.mode == 3 { 0. } else { self.scroll }).round() as i32;
+        let left = self.content.left
+            + (col as f64 * self.cell as f64 - if self.mode == 3 { self.scroll } else { 0. })
+                .round() as i32;
+        let height = self.px(match self.mode {
+            1 => self.size + 20 + (i32::from(self.lines.get(index).copied().unwrap_or(1)) - 1) * 15,
+            2 => self.size + 14,
+            3 => 32,
+            4 => 24,
+            6 => 52,
+            8 => 49,
+            _ => 24,
+        });
         Some(RECT {
             left,
             top,
-            right: (left + self.cell).min(self.content.right),
-            bottom: top + self.row,
+            right: if self.mode == 8 {
+                self.content.right
+            } else {
+                left + self.item_width
+            },
+            bottom: top + height,
         })
     }
+    pub fn content_bounds(&self) -> RECT {
+        self.content
+    }
+    pub fn horizontal(&self) -> bool {
+        self.mode == 3
+    }
     pub fn scroll_state(&self) -> (f64, f64) {
-        let height = (self.content.bottom - self.content.top).max(1) as f64;
+        let height = if self.mode == 3 {
+            self.content.right - self.content.left
+        } else {
+            self.content.bottom - self.content.top
+        }
+        .max(1) as f64;
         (
             if self.limit > 0. {
                 self.scroll / self.limit * 100.
@@ -174,12 +326,24 @@ impl Page {
         if index >= self.count {
             return;
         }
-        let top = (index / self.columns) as f64 * self.row as f64;
-        let height = (self.content.bottom - self.content.top).max(1) as f64;
+        let (top, extent, height) = if self.mode == 3 {
+            (
+                (index / self.rows_per_column) as f64 * self.cell as f64,
+                self.item_width,
+                self.content.right - self.content.left,
+            )
+        } else {
+            (
+                self.row_top(index / self.columns),
+                self.item_rect(index).map_or(self.row, |r| r.bottom - r.top),
+                self.content.bottom - self.content.top,
+            )
+        };
+        let height = height.max(1) as f64;
         if top < self.scroll {
             self.scroll = top;
-        } else if top + self.row as f64 > self.scroll + height {
-            self.scroll = top + self.row as f64 - height;
+        } else if top + extent as f64 > self.scroll + height {
+            self.scroll = top + extent as f64 - height;
         }
         self.scroll = self.scroll.clamp(0., self.limit);
     }
@@ -232,13 +396,28 @@ impl Page {
             );
         }
         let old = self.cursor.unwrap_or(0);
-        let page = (((self.content.bottom - self.content.top).max(1) / self.row).max(1) as usize)
-            * self.columns;
+        let page = if self.mode == 3 {
+            ((self.content.right - self.content.left).max(1) / self.cell).max(1) as usize
+                * self.rows_per_column
+        } else {
+            (((self.content.bottom - self.content.top).max(1) / self.row).max(1) as usize)
+                * self.columns
+        };
         let next = match key {
-            VK_UP => old.saturating_sub(self.columns),
-            VK_DOWN => (old + self.columns).min(count - 1),
-            VK_LEFT => old.saturating_sub(1),
-            VK_RIGHT => (old + 1).min(count - 1),
+            VK_UP => old.saturating_sub(if self.mode == 3 { 1 } else { self.columns }),
+            VK_DOWN => (old + if self.mode == 3 { 1 } else { self.columns }).min(count - 1),
+            VK_LEFT => old.saturating_sub(if self.mode == 3 {
+                self.rows_per_column
+            } else {
+                1
+            }),
+            VK_RIGHT => (old
+                + if self.mode == 3 {
+                    self.rows_per_column
+                } else {
+                    1
+                })
+            .min(count - 1),
             VK_HOME => 0,
             VK_END => count - 1,
             VK_PRIOR => old.saturating_sub(page),
@@ -290,6 +469,22 @@ impl Page {
         true
     }
     pub fn begin_drag(&mut self, p: POINT) -> bool {
+        if self.mode == 3 {
+            if self.limit <= 0.
+                || p.y < self.body.bottom - self.px(17)
+                || p.x < self.content.left
+                || p.x >= self.content.right
+            {
+                return false;
+            }
+            if p.x < self.thumb.left || p.x >= self.thumb.right {
+                self.scroll = self.limit
+                    * ((p.x - self.content.left) as f64
+                        / (self.content.right - self.content.left).max(1) as f64);
+            }
+            self.dragging = Some((p.x, self.scroll));
+            return true;
+        }
         if self.limit <= 0.
             || p.x < self.body.right - self.px(12)
             || p.y < self.content.top
@@ -309,6 +504,14 @@ impl Page {
         let Some((start, scroll)) = self.dragging else {
             return false;
         };
+        if self.mode == 3 {
+            let travel =
+                (self.content.right - self.content.left - (self.thumb.right - self.thumb.left))
+                    .max(1);
+            self.scroll =
+                (scroll + (p.x - start) as f64 / travel as f64 * self.limit).clamp(0., self.limit);
+            return true;
+        }
         let travel =
             (self.content.bottom - self.content.top - (self.thumb.bottom - self.thumb.top)).max(1);
         self.scroll =
@@ -317,6 +520,59 @@ impl Page {
     }
     pub fn release(&mut self) {
         self.dragging = None;
+    }
+    pub fn invalidate_layout(&mut self) {
+        self.measured = None;
+    }
+    unsafe fn measure(&mut self, dc: HDC, entries: &[Entry]) {
+        let signature = (
+            entries.as_ptr() as usize,
+            entries.len(),
+            self.mode,
+            self.size,
+            self.px(100),
+        );
+        if self.measured == Some(signature) {
+            return;
+        }
+        self.measured = Some(signature);
+        self.lines.clear();
+        self.rows_measured = None;
+        self.layout_measured = None;
+        self.text_width = 0;
+        if self.mode == 1 {
+            let width = self
+                .px(crate::folder_view::icon_item_width(self.size) - 14)
+                .max(1);
+            self.lines.reserve(entries.len());
+            for entry in entries {
+                let mut rect = RECT {
+                    right: width,
+                    ..Default::default()
+                };
+                DrawTextW(
+                    dc,
+                    &mut entry.name.encode_utf16().collect::<Vec<_>>(),
+                    &mut rect,
+                    DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+                );
+                let lines = ((rect.bottom + self.px(15) - 1) / self.px(15).max(1)).clamp(1, 4);
+                self.lines.push(lines as u8);
+            }
+        } else if self.mode == 3 {
+            for entry in entries {
+                let mut rect = RECT::default();
+                DrawTextW(
+                    dc,
+                    &mut entry.name.encode_utf16().collect::<Vec<_>>(),
+                    &mut rect,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                self.text_width = self
+                    .text_width
+                    .max((rect.right as f32 / self.scale).ceil() as i32 + 4);
+            }
+        }
     }
     pub unsafe fn paint(
         &mut self,
@@ -332,7 +588,6 @@ impl Page {
         self.body = body;
         self.scale = scale;
         self.count = entries.len();
-        self.layout();
         self.selected.retain(|i| *i < entries.len());
         let bg = if dark { 0x191919 } else { 0xffffff };
         let fg = if dark { 0xe8e8e8 } else { 0x191919 };
@@ -340,14 +595,30 @@ impl Page {
         crate::paint::fill(dc, body, bg, 0);
         let dpi = self.px(100);
         if self.fonts.as_ref().is_none_or(|f| f.dpi != dpi) {
+            let mut shell_font = LOGFONTW::default();
+            let font = if windows::Win32::UI::HiDpi::SystemParametersInfoForDpi(
+                windows::Win32::UI::WindowsAndMessaging::SPI_GETICONTITLELOGFONT.0,
+                std::mem::size_of::<LOGFONTW>() as u32,
+                Some((&mut shell_font as *mut LOGFONTW).cast()),
+                0,
+                self.px(96).max(1) as u32,
+            )
+            .is_ok()
+            {
+                CreateFontIndirectW(&shell_font)
+            } else {
+                crate::paint::font(self.px(12), false, false)
+            };
             self.fonts = Some(Fonts {
-                main: crate::paint::font(self.px(12), false, false),
+                main: font,
                 small: crate::paint::font(self.px(11), false, false),
                 dpi,
             });
         }
         let old_font = SelectObject(dc, self.fonts.as_ref().unwrap().main.into());
         SetBkMode(dc, TRANSPARENT);
+        self.measure(dc, entries);
+        self.layout();
         let mut hits = vec![(body, "file:background".into())];
         let width = self.content.right - self.content.left;
         let name_width = (width * 54 / 100).max(self.px(180)).min(width);
@@ -369,7 +640,7 @@ impl Page {
                     left: boundaries[i],
                     top: body.top,
                     right: boundaries[i + 1],
-                    bottom: self.content.top,
+                    bottom: body.top + self.px(25),
                 };
                 if inside(rect, mouse) {
                     crate::paint::fill(dc, rect, if dark { 0x292929 } else { 0xf2f2f2 }, 0);
@@ -395,24 +666,44 @@ impl Page {
             );
         }
         self.visible.clear();
-        let first_row = (self.scroll / self.row as f64).floor() as usize;
-        let rows = ((self.content.bottom - self.content.top).max(1) as usize)
-            .div_ceil(self.row as usize)
-            + 1;
-        let end = ((first_row + rows) * self.columns).min(entries.len());
-        for index in (first_row * self.columns).min(entries.len())..end {
+        let horizontal = self.mode == 3;
+        let pitch = if horizontal { self.cell } else { self.row };
+        let per_line = if horizontal {
+            self.rows_per_column
+        } else {
+            self.columns
+        };
+        let extent = if horizontal {
+            self.content.right - self.content.left
+        } else {
+            self.content.bottom - self.content.top
+        };
+        let first_row = if self.mode == 1 {
+            self.row_offsets
+                .partition_point(|y| *y as f64 <= self.scroll)
+                .saturating_sub(1)
+        } else {
+            (self.scroll / pitch as f64).floor() as usize
+        };
+        let rows = (extent.max(1) as usize).div_ceil(pitch as usize) + 1;
+        let end = ((first_row + rows) * per_line).min(entries.len());
+        for index in (first_row * per_line).min(entries.len())..end {
             let rect = self.item_rect(index).unwrap();
-            if rect.bottom > self.content.top && rect.top < self.content.bottom {
+            if rect.bottom > self.content.top
+                && rect.top < self.content.bottom
+                && rect.right > self.content.left
+                && rect.left < self.content.right
+            {
                 self.visible.push((index, rect));
             }
         }
         let edge = self
-            .px(if self.mode == 1 {
+            .px(if matches!(self.mode, 1 | 2) {
                 self.size
             } else if self.mode == 6 {
                 48
             } else if self.mode == 8 {
-                40
+                32
             } else {
                 16
             })
@@ -452,16 +743,31 @@ impl Page {
             let icon = if self.mode == 1 {
                 RECT {
                     left: rect.left + (rect.right - rect.left - edge) / 2,
-                    top: rect.top + self.px(5),
+                    top: rect.top,
                     right: rect.left + (rect.right - rect.left + edge) / 2,
-                    bottom: rect.top + self.px(5) + edge,
+                    bottom: rect.top + edge,
                 }
             } else {
+                let offset = self.px(match self.mode {
+                    2 | 3 => 32,
+                    4 => 4,
+                    6 => 4,
+                    8 => 34,
+                    _ => 4,
+                });
+                let top = rect.top
+                    + self.px(if self.mode == 4 {
+                        3
+                    } else if self.mode == 6 {
+                        2
+                    } else {
+                        7
+                    });
                 RECT {
-                    left: rect.left + self.px(12),
-                    top: rect.top + (self.row - edge) / 2,
-                    right: rect.left + self.px(12) + edge,
-                    bottom: rect.top + (self.row + edge) / 2,
+                    left: rect.left + offset,
+                    top,
+                    right: rect.left + offset + edge,
+                    bottom: top + edge,
                 }
             };
             if !self.media.draw(dc, source, entry, edge, icon) {
@@ -486,14 +792,14 @@ impl Page {
                 draw_text(
                     dc,
                     RECT {
-                        left: rect.left + self.px(6),
-                        top: icon.bottom + self.px(3),
-                        right: rect.right - self.px(6),
-                        bottom: rect.bottom - self.px(3),
+                        left: rect.left + self.px(7),
+                        top: icon.bottom + self.px(2),
+                        right: rect.right - self.px(7),
+                        bottom: rect.bottom - self.px(2),
                     },
                     &entry.name,
                     fg,
-                    DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS,
+                    DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL,
                 );
             } else {
                 let name_right = if self.mode == 4 {
@@ -504,11 +810,18 @@ impl Page {
                 draw_text(
                     dc,
                     RECT {
-                        left: icon.right + self.px(8),
-                        top: rect.top,
+                        left: icon.right
+                            + self.px(if matches!(self.mode, 2 | 3) {
+                                0
+                            } else if self.mode == 6 {
+                                3
+                            } else {
+                                2
+                            }),
+                        top: rect.top + self.px(if self.mode == 6 { 5 } else { 0 }),
                         right: name_right - self.px(8),
                         bottom: if matches!(self.mode, 6 | 8) {
-                            rect.top + self.row / 2
+                            rect.top + self.px(if self.mode == 6 { 20 } else { 25 })
                         } else {
                             rect.bottom
                         },
@@ -570,12 +883,12 @@ impl Page {
                         dc,
                         RECT {
                             left: icon.right + self.px(8),
-                            top: rect.top + self.row / 2,
+                            top: rect.top + self.px(23),
                             right: rect.right - self.px(8),
                             bottom: rect.bottom,
                         },
                         &format!(
-                            "{}   {}",
+                            "{}\n{}",
                             kind(entry),
                             if entry.is_dir {
                                 String::new()
@@ -584,7 +897,7 @@ impl Page {
                             }
                         ),
                         muted,
-                        DT_SINGLELINE | DT_END_ELLIPSIS,
+                        DT_END_ELLIPSIS,
                     );
                 }
             }
@@ -596,17 +909,31 @@ impl Page {
         RestoreDC(dc, saved);
         DeleteDC(source);
         if self.limit > 0. {
-            let height = self.content.bottom - self.content.top;
+            let height = if horizontal {
+                self.content.right - self.content.left
+            } else {
+                self.content.bottom - self.content.top
+            };
             let thumb_height = ((height as f64 * self.scroll_state().1) as i32)
                 .max(self.px(28))
                 .min(height);
             let top = self.content.top
                 + ((height - thumb_height) as f64 * self.scroll / self.limit).round() as i32;
-            self.thumb = RECT {
-                left: body.right - self.px(8),
-                top,
-                right: body.right - self.px(3),
-                bottom: top + thumb_height,
+            self.thumb = if horizontal {
+                let left = self.content.left + top - self.content.top;
+                RECT {
+                    left,
+                    top: body.bottom - self.px(8),
+                    right: left + thumb_height,
+                    bottom: body.bottom - self.px(3),
+                }
+            } else {
+                RECT {
+                    left: body.right - self.px(8),
+                    top,
+                    right: body.right - self.px(3),
+                    bottom: top + thumb_height,
+                }
             };
             crate::paint::fill(
                 dc,
@@ -685,6 +1012,110 @@ fn date(value: u64) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn explorer_selection_bounds_are_independent_of_the_grid_pitch() {
+        let mut page = Page::default();
+        page.body = RECT {
+            left: 205,
+            top: 136,
+            right: 1108,
+            bottom: 708,
+        };
+        page.count = 51;
+        for (size, width, height, pitch) in
+            [(48, 74, 68, 80), (96, 105, 116, 109), (256, 271, 276, 290)]
+        {
+            page.set_mode(1, size);
+            page.lines = vec![1; page.count];
+            if size == 48 {
+                page.lines[3..].fill(2);
+            }
+            page.rows_measured = None;
+            page.layout_measured = None;
+            page.layout();
+            let first = page.item_rect(0).unwrap();
+            let second = page.item_rect(1).unwrap();
+            assert_eq!(
+                (
+                    first.left,
+                    first.top,
+                    first.right - first.left,
+                    first.bottom - first.top
+                ),
+                (219, 142, width, height)
+            );
+            assert_eq!(second.left - first.left, pitch);
+        }
+        page.set_mode(3, 16);
+        page.text_width = 88;
+        page.layout();
+        assert_eq!(page.rows_per_column, 17);
+        assert_eq!(page.item_rect(1).unwrap().top, 175);
+        assert_eq!(page.item_rect(17).unwrap().left, 369);
+        page.key(VK_RIGHT.0, false, false, 51);
+        assert_eq!(page.cursor, Some(17));
+    }
+    #[test]
+    fn explorer_wrapped_names_size_each_row_without_changing_short_item_bounds() {
+        let mut page = Page::default();
+        page.body = RECT {
+            left: 205,
+            top: 136,
+            right: 1108,
+            bottom: 708,
+        };
+        page.count = 51;
+        page.set_mode(1, 256);
+        page.lines = vec![2; 51];
+        page.lines[..3].fill(1);
+        page.rows_measured = None;
+        page.layout_measured = None;
+        page.layout();
+        assert_eq!(page.item_rect(0).unwrap().bottom, 418);
+        assert_eq!(page.item_rect(3).unwrap().top, 419);
+        assert_eq!(page.item_rect(6).unwrap().top, 711);
+        assert_eq!(page.item_rect(3).unwrap().bottom, 710);
+        page.ensure_visible(50);
+        assert!(page.item_rect(50).unwrap().bottom <= page.content.bottom);
+        page.scroll_to(100.);
+        assert!(page.item_rect(50).unwrap().bottom <= page.content.bottom);
+    }
+    #[test]
+    fn shell_label_measurement_wraps_unspaced_filenames_and_is_cached() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = crate::paint::font(12, false, false);
+            let old = SelectObject(dc, font.into());
+            let entries: Vec<_> = ["A00", "A01", "B00.png", "Document00.txt"]
+                .into_iter()
+                .map(|name| Entry {
+                    path: name.into(),
+                    name: name.into(),
+                    is_dir: false,
+                    attributes: 0,
+                    size: 0,
+                    modified: 0,
+                })
+                .collect();
+            let mut page = Page::default();
+            page.count = entries.len();
+            page.set_mode(1, 48);
+            page.measure(dc, &entries);
+            assert_eq!(page.lines, [1, 1, 1, 2]);
+            let allocation = page.lines.as_ptr();
+            page.measure(dc, &entries);
+            assert_eq!(page.lines.as_ptr(), allocation);
+            page.set_mode(1, 96);
+            page.measure(dc, &entries);
+            assert_eq!(page.lines, [1, 1, 1, 1]);
+            page.set_mode(3, 16);
+            page.measure(dc, &entries);
+            assert_eq!(page.text_width, 88);
+            SelectObject(dc, old);
+            DeleteObject(font.into());
+            DeleteDC(dc);
+        }
+    }
+    #[test]
     fn typing_selects_prefixes_and_repeated_letters_cycle() {
         let entries: Vec<_> = ["Alpha", "Beta", "Bravo", "Тест", "Тихо"]
             .into_iter()
@@ -726,7 +1157,7 @@ mod tests {
         for _ in 0..120 {
             page.wheel(-120);
         }
-        assert_eq!(page.scroll, 8640.);
+        assert_eq!(page.scroll, 10080.);
         page.scroll_to(100.);
         let last = page.item_rect(999_999).unwrap();
         assert!(last.bottom <= page.content.bottom + 1);

@@ -738,14 +738,19 @@ impl ISelectionProvider_Impl for Node_Impl {
     }
 }
 impl Node_Impl {
-    fn file_scroll(&self) -> Result<(f64, f64)> {
+    fn file_scroll(&self) -> Result<(f64, f64, bool)> {
         self.element()?;
         if self.key != Key::Files {
             return Err(unsupported());
         }
-        crate::with(|a| a.tab().files.as_ref().map(|f| f.page.scroll_state()))
-            .flatten()
-            .ok_or_else(unsupported)
+        crate::with(|a| {
+            a.tab().files.as_ref().map(|f| {
+                let (percent, fraction) = f.page.scroll_state();
+                (percent, fraction, f.page.horizontal())
+            })
+        })
+        .flatten()
+        .ok_or_else(unsupported)
     }
     fn file_scroll_to(&self, percent: f64) -> Result<()> {
         self.file_scroll()?;
@@ -760,11 +765,16 @@ impl Node_Impl {
 }
 impl IScrollProvider_Impl for Node_Impl {
     fn Scroll(&self, horizontal: ScrollAmount, vertical: ScrollAmount) -> Result<()> {
-        if horizontal != ScrollAmount_NoAmount {
+        let (percent, fraction, is_horizontal) = self.file_scroll()?;
+        let (amount, inactive) = if is_horizontal {
+            (horizontal, vertical)
+        } else {
+            (vertical, horizontal)
+        };
+        if inactive != ScrollAmount_NoAmount {
             return Err(unsupported());
         }
-        let (percent, fraction) = self.file_scroll()?;
-        let pages = match vertical {
+        let pages = match amount {
             ScrollAmount_NoAmount => 0.0,
             ScrollAmount_LargeDecrement => -0.9,
             ScrollAmount_LargeIncrement => 0.9,
@@ -780,40 +790,55 @@ impl IScrollProvider_Impl for Node_Impl {
         )
     }
     fn SetScrollPercent(&self, horizontal: f64, vertical: f64) -> Result<()> {
-        self.file_scroll()?;
-        if horizontal != -1.0
-            || !vertical.is_finite()
-            || (vertical != -1.0 && !(0.0..=100.0).contains(&vertical))
+        let (_, _, is_horizontal) = self.file_scroll()?;
+        let (percent, inactive) = if is_horizontal {
+            (horizontal, vertical)
+        } else {
+            (vertical, horizontal)
+        };
+        if inactive != -1.0
+            || !percent.is_finite()
+            || (percent != -1.0 && !(0.0..=100.0).contains(&percent))
         {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        if vertical == -1.0 {
+        if percent == -1.0 {
             Ok(())
         } else {
-            self.file_scroll_to(vertical)
+            self.file_scroll_to(percent)
         }
     }
     fn HorizontalScrollPercent(&self) -> Result<f64> {
-        self.file_scroll()?;
-        Ok(-1.0)
+        let (p, f, horizontal) = self.file_scroll()?;
+        Ok(if !horizontal || f >= 1.0 { -1.0 } else { p })
     }
     fn VerticalScrollPercent(&self) -> Result<f64> {
-        let (p, f) = self.file_scroll()?;
-        Ok(if f >= 1.0 { -1.0 } else { p })
+        let (p, f, horizontal) = self.file_scroll()?;
+        Ok(if horizontal || f >= 1.0 { -1.0 } else { p })
     }
     fn HorizontalViewSize(&self) -> Result<f64> {
-        self.file_scroll()?;
-        Ok(100.0)
+        let (_, f, horizontal) = self.file_scroll()?;
+        Ok(if horizontal {
+            f.clamp(0.0, 1.0) * 100.0
+        } else {
+            100.0
+        })
     }
     fn VerticalViewSize(&self) -> Result<f64> {
-        Ok(self.file_scroll()?.1.clamp(0.0, 1.0) * 100.0)
+        let (_, f, horizontal) = self.file_scroll()?;
+        Ok(if horizontal {
+            100.0
+        } else {
+            f.clamp(0.0, 1.0) * 100.0
+        })
     }
     fn HorizontallyScrollable(&self) -> Result<BOOL> {
-        self.file_scroll()?;
-        Ok(false.into())
+        let (_, f, horizontal) = self.file_scroll()?;
+        Ok((horizontal && f < 1.0).into())
     }
     fn VerticallyScrollable(&self) -> Result<BOOL> {
-        Ok((self.file_scroll()?.1 < 1.0).into())
+        let (_, f, horizontal) = self.file_scroll()?;
+        Ok((!horizontal && f < 1.0).into())
     }
 }
 

@@ -109,6 +109,7 @@ impl State {
         if !self.model.receive() {
             return false;
         }
+        self.page.invalidate_layout();
         if self.first_batch && !self.model.entries.is_empty() {
             crate::diagnostics::trace(format!(
                 "Files: first batch {} entries in {:?}",
@@ -150,6 +151,7 @@ impl State {
             .and_then(|i| self.model.entries.get(i))
             .map(|e| e.path.clone());
         self.model.append_search(entries, complete);
+        self.page.invalidate_layout();
         if selected.is_empty() {
             self.page.selected.clear();
         } else {
@@ -298,6 +300,7 @@ impl App {
                 let key = sort_key(index);
                 let (old, descending) = files.model.sort();
                 files.model.set_sort(key, old == key && !descending);
+                files.page.invalidate_layout();
             }
         } else if id == "file:background" {
             self.files_select(None, false, false);
@@ -596,6 +599,7 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
                 } else {
                     f.model.set_sort(old, value == "descending");
                 }
+                f.page.invalidate_layout();
             } else if matches!(action, "selectall" | "deselect" | "invert") {
                 f.page.selected = (0..f.model.entries.len())
                     .filter(|i| match action {
