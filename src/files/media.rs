@@ -28,6 +28,7 @@ struct Request {
     attributes: u32,
     edge: i32,
     thumbnail: bool,
+    generation: usize,
 }
 struct Image {
     request: Request,
@@ -53,6 +54,7 @@ struct Shared {
     wake: Condvar,
     owner: AtomicUsize,
     notified: AtomicBool,
+    generation: AtomicUsize,
 }
 pub struct Media {
     shared: Arc<Shared>,
@@ -62,6 +64,8 @@ pub struct Media {
     clock: u64,
     mode: i32,
     scale: f32,
+    icons_only: bool,
+    generation: usize,
 }
 impl Default for Media {
     fn default() -> Self {
@@ -74,6 +78,8 @@ impl Default for Media {
             clock: 0,
             mode: 0,
             scale: 1.,
+            icons_only: false,
+            generation: 0,
         }
     }
 }
@@ -90,6 +96,24 @@ impl Media {
     pub fn set_view(&mut self, mode: i32, scale: f32) {
         self.mode = mode;
         self.scale = scale.max(0.5);
+    }
+    pub fn set_icons_only(&mut self, icons_only: bool) {
+        if self.icons_only == icons_only {
+            return;
+        }
+        self.icons_only = icons_only;
+        self.generation = self.generation.wrapping_add(1);
+        let mut jobs = self.shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared
+            .generation
+            .store(self.generation, Ordering::Release);
+        jobs.pending.clear();
+        jobs.active.clear();
+        self.cache.clear();
+        crate::diagnostics::trace(format!(
+            "Files media policy: generation={} icons_only={icons_only}",
+            self.generation
+        ));
     }
     pub fn owner(&self, owner: HWND) {
         self.shared.owner.store(owner.0 as usize, Ordering::Relaxed);
@@ -118,7 +142,13 @@ impl Media {
                         jobs.active.insert(request.key.clone());
                         request
                     };
+                    if request.generation != shared.generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let image = load(request);
+                    if image.request.generation != shared.generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     // A hidden tab may stop painting. A bounded blocking send
                     // sleeps until it becomes visible or its receiver is dropped.
                     if tx.send(image).is_err() {
@@ -139,14 +169,21 @@ impl Media {
                 CoUninitialize();
             });
     }
-    fn request(entry: &Entry, edge: i32, scale: f32) -> Request {
+    fn request(
+        entry: &Entry,
+        edge: i32,
+        scale: f32,
+        icons_only: bool,
+        generation: usize,
+    ) -> Request {
         let extension = entry
             .path
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        let thumbnail = edge as f32 > 16. * scale
+        let thumbnail = !icons_only
+            && edge as f32 > 16. * scale
             && !entry.is_dir
             && matches!(
                 extension.as_str(),
@@ -182,6 +219,7 @@ impl Media {
             attributes: entry.attributes,
             edge,
             thumbnail,
+            generation,
         }
     }
     pub fn prepare(
@@ -194,6 +232,9 @@ impl Media {
         self.clock = self.clock.wrapping_add(1);
         self.shared.notified.store(false, Ordering::Release);
         while let Ok(image) = self.rx.try_recv() {
+            if image.request.generation != self.generation {
+                continue;
+            }
             self.shared
                 .jobs
                 .lock()
@@ -224,7 +265,7 @@ impl Media {
         let requests: Vec<_> = visible
             .iter()
             .filter_map(|(i, _)| entries.get(*i))
-            .map(|e| Self::request(e, edge, self.scale))
+            .map(|e| Self::request(e, edge, self.scale, self.icons_only, self.generation))
             .collect();
         let mut jobs = self.shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.pending.clear();
@@ -270,7 +311,7 @@ impl Media {
         edge: i32,
         rect: windows::Win32::Foundation::RECT,
     ) -> bool {
-        let key = Self::request(entry, edge, self.scale).key;
+        let key = Self::request(entry, edge, self.scale, self.icons_only, self.generation).key;
         let Some(cached) = self.cache.get(&key) else {
             return false;
         };
@@ -330,6 +371,10 @@ impl Media {
     }
 }
 unsafe fn load(request: Request) -> Image {
+    crate::diagnostics::trace(format!(
+        "Files media extract: generation={} thumbnail={} path={}",
+        request.generation, request.thumbnail, request.path
+    ));
     let mut bitmap = None;
     let mut thumbnail = false;
     // Icon extraction is also requested at the display resolution. GetImage
@@ -580,24 +625,24 @@ mod tests {
         let mut changed = original.clone();
         changed.modified += 1;
         assert_ne!(
-            Media::request(&original, 96, 1.).key,
-            Media::request(&changed, 96, 1.).key
+            Media::request(&original, 96, 1., false, 0).key,
+            Media::request(&changed, 96, 1., false, 0).key
         );
         changed.modified = original.modified;
         changed.size += 1;
         assert_ne!(
-            Media::request(&original, 96, 1.).key,
-            Media::request(&changed, 96, 1.).key
+            Media::request(&original, 96, 1., false, 0).key,
+            Media::request(&changed, 96, 1., false, 0).key
         );
-        assert!(Media::request(&original, 17, 1.).thumbnail);
-        assert!(!Media::request(&original, 24, 1.5).thumbnail);
+        assert!(Media::request(&original, 17, 1., false, 0).thumbnail);
+        assert!(!Media::request(&original, 24, 1.5, false, 0).thumbnail);
         assert_eq!(
-            Media::request(&entry("C:/owned/a.txt"), 256, 1.).key,
-            Media::request(&entry("D:/owned/b.txt"), 256, 1.).key
+            Media::request(&entry("C:/owned/a.txt"), 256, 1., false, 0).key,
+            Media::request(&entry("D:/owned/b.txt"), 256, 1., false, 0).key
         );
         assert_ne!(
-            Media::request(&entry("C:/owned/a.exe"), 256, 1.).key,
-            Media::request(&entry("D:/owned/b.exe"), 256, 1.).key
+            Media::request(&entry("C:/owned/a.exe"), 256, 1., false, 0).key,
+            Media::request(&entry("D:/owned/b.exe"), 256, 1., false, 0).key
         );
     }
 
@@ -688,5 +733,103 @@ mod tests {
             );
             assert_eq!(std::slice::from_raw_parts(bits.cast::<u8>(), 8), &source);
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    fn entry(name: &str) -> Entry {
+        Entry {
+            path: name.into(),
+            name: name.into(),
+            label: name.into(),
+            is_dir: false,
+            attributes: 0x80,
+            size: 42,
+            modified: 17,
+        }
+    }
+    #[test]
+    fn icons_only_never_requests_thumbnails_in_any_mode_or_supported_format() {
+        for extension in [
+            "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif", "heic",
+            "mp4", "webm", "mkv", "mov",
+        ] {
+            let entry = entry(&format!("owned.{extension}"));
+            for edge in [16, 32, 48, 96, 256, 512] {
+                let icons = Media::request(&entry, edge, 1., true, 3);
+                assert!(!icons.thumbnail);
+                assert!(!icons.key.starts_with("t:"));
+                assert_eq!(icons.generation, 3);
+                assert_eq!(
+                    Media::request(&entry, edge, 1., false, 4).thumbnail,
+                    edge > 16
+                );
+            }
+        }
+    }
+    #[test]
+    fn policy_changes_discard_cached_queued_and_late_images_even_after_switching_back() {
+        let mut media = Media::default();
+        let tx = media.sender.take().unwrap(); // Exercise completions without starting a Shell STA.
+        let entries = vec![entry("owned.png")];
+        let old = Media::request(&entries[0], 96, 1., false, 0);
+        media
+            .shared
+            .jobs
+            .lock()
+            .unwrap()
+            .pending
+            .push_back(old.clone());
+        media
+            .shared
+            .jobs
+            .lock()
+            .unwrap()
+            .active
+            .insert(old.key.clone());
+        media.set_icons_only(true);
+        assert!(media.shared.jobs.lock().unwrap().pending.is_empty());
+        assert!(media.shared.jobs.lock().unwrap().active.is_empty());
+        tx.send(Image {
+            thumbnail: old.thumbnail,
+            request: old.clone(),
+            bitmap: None,
+            icon: Icon(HICON::default()),
+        })
+        .unwrap();
+        media.prepare(&entries, &[(0, Default::default())], 96);
+        assert!(media.cache.is_empty());
+        let icons = media
+            .shared
+            .jobs
+            .lock()
+            .unwrap()
+            .pending
+            .front()
+            .unwrap()
+            .clone();
+        assert!(!icons.thumbnail);
+        media.set_icons_only(false);
+        tx.send(Image {
+            thumbnail: icons.thumbnail,
+            request: icons,
+            bitmap: None,
+            icon: Icon(HICON::default()),
+        })
+        .unwrap();
+        tx.send(Image {
+            thumbnail: old.thumbnail,
+            request: old,
+            bitmap: None,
+            icon: Icon(HICON::default()),
+        })
+        .unwrap();
+        media.prepare(&entries, &[(0, Default::default())], 96);
+        assert!(media.cache.is_empty());
+        let pending = media.shared.jobs.lock().unwrap();
+        assert!(pending.pending.front().unwrap().thumbnail);
+        assert_eq!(pending.pending.front().unwrap().generation, 2);
     }
 }

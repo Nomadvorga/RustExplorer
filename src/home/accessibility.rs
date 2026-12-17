@@ -62,6 +62,7 @@ enum Key {
     Files,
     Sections,
     Item(String),
+    Checkbox(String),
     Column(usize),
     Section(usize),
     Expander(bool), // true = folders
@@ -168,6 +169,7 @@ impl Context {
     ISelectionProvider,
     IExpandCollapseProvider,
     IScrollProvider,
+    IToggleProvider,
     Agile = false
 )]
 struct Node {
@@ -202,6 +204,34 @@ impl Node_Impl {
         let key = self.key.clone();
         let result = crate::with(|a| unsafe {
             if a.on_files() {
+                if let Key::Checkbox(path) = &key {
+                    if a.files_pointer_active() {
+                        return Err(rejected());
+                    }
+                    let files = a.tab().files.as_ref().ok_or_else(unavailable)?;
+                    if !files.page.checkboxes() {
+                        return Err(unavailable());
+                    }
+                    let index = files
+                        .model
+                        .entries
+                        .iter()
+                        .position(|e| e.path.to_string_lossy() == path.as_str())
+                        .ok_or_else(unavailable)?;
+                    match action {
+                        Action::Toggle => a.files_select(Some(index), true, false),
+                        Action::Focus => {
+                            let files = a.tabs[a.index].files.as_mut().unwrap();
+                            files.page.cursor = Some(index);
+                            files.page.ensure_visible(index);
+                            a.focus_area = FocusArea::Files;
+                            SetFocus(Some(a.h));
+                            a.redraw();
+                        }
+                        _ => return Err(unsupported()),
+                    }
+                    return Ok(());
+                }
                 if let Key::Column(index) = &key {
                     if action == Action::Invoke {
                         a.files_action(&format!("file:sort:{index}"));
@@ -402,6 +432,7 @@ enum Action {
     Remove,
     Expand,
     Collapse,
+    Toggle,
 }
 
 unsafe fn output<T>(out: *mut T, value: T) -> Result<()> {
@@ -432,6 +463,9 @@ impl Simple_Impl for Node_Impl {
             output(out, ptr::null_mut())?;
             let provider = self.context.node(&self.element()?.1);
             let pattern: Option<IUnknown> = match (&self.key, id) {
+                (Key::Checkbox(_), UIA_TogglePatternId) => {
+                    Some(provider.cast::<IToggleProvider>()?.cast()?)
+                }
                 (
                     Key::Item(_) | Key::Column(_) | Key::Section(_) | Key::Expander(_),
                     UIA_InvokePatternId,
@@ -465,6 +499,7 @@ impl Simple_Impl for Node_Impl {
                 Key::Folders | Key::Files => UIA_ListControlTypeId,
                 Key::Sections => UIA_TabControlTypeId,
                 Key::Item(_) => UIA_ListItemControlTypeId,
+                Key::Checkbox(_) => UIA_CheckBoxControlTypeId,
                 Key::Column(_) => UIA_HeaderItemControlTypeId,
                 Key::Section(_) => UIA_TabItemControlTypeId,
                 _ => UIA_ButtonControlTypeId,
@@ -481,6 +516,16 @@ impl Simple_Impl for Node_Impl {
                 | UIA_IsControlElementPropertyId
                 | UIA_IsContentElementPropertyId => VARIANT::from(true),
                 UIA_IsKeyboardFocusablePropertyId => VARIANT::from(e.focusable),
+                UIA_IsTogglePatternAvailablePropertyId => {
+                    VARIANT::from(matches!(self.key, Key::Checkbox(_)))
+                }
+                UIA_ToggleToggleStatePropertyId if matches!(self.key, Key::Checkbox(_)) => {
+                    VARIANT::from(if e.selected {
+                        ToggleState_On.0
+                    } else {
+                        ToggleState_Off.0
+                    })
+                }
                 UIA_IsInvokePatternAvailablePropertyId => VARIANT::from(matches!(
                     self.key,
                     Key::Item(_) | Key::Column(_) | Key::Section(_) | Key::Expander(_)
@@ -675,6 +720,22 @@ impl Root_Impl for Node_Impl {
 impl IInvokeProvider_Impl for Node_Impl {
     fn Invoke(&self) -> Result<()> {
         self.action(Action::Invoke)
+    }
+}
+impl IToggleProvider_Impl for Node_Impl {
+    fn Toggle(&self) -> Result<()> {
+        self.action(Action::Toggle)
+    }
+    fn ToggleState(&self) -> Result<ToggleState> {
+        let e = self.element()?.1;
+        if !matches!(e.key, Key::Checkbox(_)) {
+            return Err(unsupported());
+        }
+        Ok(if e.selected {
+            ToggleState_On
+        } else {
+            ToggleState_Off
+        })
     }
 }
 impl ISelectionItemProvider_Impl for Node_Impl {
@@ -970,16 +1031,33 @@ unsafe fn publish(hwnd: HWND) -> bool {
         };
         if e.selected != previous.selected {
             let provider = context.node(e);
-            let _ = UiaRaiseAutomationEvent(
-                &provider,
-                if e.selected && matches!(e.key, Key::Section(_)) {
-                    UIA_SelectionItem_ElementSelectedEventId
-                } else if e.selected {
-                    UIA_SelectionItem_ElementAddedToSelectionEventId
-                } else {
-                    UIA_SelectionItem_ElementRemovedFromSelectionEventId
-                },
-            );
+            if matches!(e.key, Key::Checkbox(_)) {
+                let _ = UiaRaiseAutomationPropertyChangedEvent(
+                    &provider,
+                    UIA_ToggleToggleStatePropertyId,
+                    &VARIANT::from(if previous.selected {
+                        ToggleState_On.0
+                    } else {
+                        ToggleState_Off.0
+                    }),
+                    &VARIANT::from(if e.selected {
+                        ToggleState_On.0
+                    } else {
+                        ToggleState_Off.0
+                    }),
+                );
+            } else {
+                let _ = UiaRaiseAutomationEvent(
+                    &provider,
+                    if e.selected && matches!(e.key, Key::Section(_)) {
+                        UIA_SelectionItem_ElementSelectedEventId
+                    } else if e.selected {
+                        UIA_SelectionItem_ElementAddedToSelectionEventId
+                    } else {
+                        UIA_SelectionItem_ElementRemovedFromSelectionEventId
+                    },
+                );
+            }
         }
         if matches!(e.key, Key::Expander(_)) && e.expanded != previous.expanded {
             let state = |expanded| {
@@ -1325,12 +1403,28 @@ unsafe fn capture_files(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
             parent: Key::Files,
             id: 0,
             name: entry.label.clone(),
-            description: path,
+            description: path.clone(),
             rect: screen(clipped),
             selected: files.page.selected.contains(index),
             expanded: false,
             focusable: true,
         });
+        if let Some(check) = files.page.checkbox_rect(*index) {
+            let mut clipped_check = RECT::default();
+            if IntersectRect(&mut clipped_check, &check, &files.page.content_bounds()).as_bool() {
+                elements.push(Element {
+                    key: Key::Checkbox(path.clone()),
+                    parent: Key::Item(path.clone()),
+                    id: 0,
+                    name: format!("Выбрать {}", entry.label),
+                    description: path,
+                    rect: screen(clipped_check),
+                    selected: files.page.selected.contains(index),
+                    expanded: false,
+                    focusable: true,
+                });
+            }
+        }
     }
     let focus = if GetFocus() == hwnd && a.editing == 0 && a.focus_area == FocusArea::Files {
         files

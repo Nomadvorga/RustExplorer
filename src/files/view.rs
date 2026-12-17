@@ -1,6 +1,7 @@
 //! An indexed viewport backed by cancellable asynchronous Shell text metrics.
 //! Paint, wheel and rectangle lookup never measure the directory synchronously.
 use super::{media::Media, model::Entry};
+use crate::options::{Key, Settings};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 #[path = "geometry.rs"]
 mod geometry;
@@ -59,6 +60,7 @@ pub struct Page {
     thumb: RECT,
     typed: String,
     typed_at: Option<Instant>,
+    settings: Settings,
 }
 impl Default for Page {
     fn default() -> Self {
@@ -98,6 +100,7 @@ impl Default for Page {
             thumb: RECT::default(),
             typed: String::new(),
             typed_at: None,
+            settings: Settings::default(),
         }
     }
 }
@@ -105,6 +108,55 @@ impl Page {
     pub fn set_owner(&mut self, owner: HWND) {
         self.media.owner(owner);
         self.metrics.owner(owner);
+    }
+    pub fn set_settings(&mut self, settings: Settings) {
+        let layout = [Key::Compact, Key::ItemCheckboxes]
+            .iter()
+            .any(|key| self.settings.value(*key) != settings.value(*key));
+        self.settings = settings;
+        self.media.set_icons_only(settings.enabled(Key::IconsOnly));
+        if layout {
+            self.invalidate_layout();
+        }
+    }
+    pub fn checkboxes(&self) -> bool {
+        self.settings.enabled(Key::ItemCheckboxes)
+    }
+    pub fn checkbox_rect(&self, index: usize) -> Option<RECT> {
+        let item = self.item_rect(index)?;
+        let mut rect = self.settings.checkbox_rect(item, self.scale)?;
+        if self.mode != 1 {
+            let edge = rect.bottom - rect.top;
+            rect.top = item.top + (item.bottom - item.top - edge) / 2;
+            rect.bottom = rect.top + edge;
+        }
+        Some(rect)
+    }
+    pub fn checkbox_hit(&self, index: usize, point: POINT) -> bool {
+        inside(self.content, point) && self.checkbox_rect(index).is_some_and(|r| inside(r, point))
+    }
+    pub fn label_rect(&self, index: usize) -> Option<RECT> {
+        let rect = self.item_rect(index)?;
+        if self.mode == 1 {
+            return Some(RECT {
+                left: rect.left + self.px(7),
+                top: rect.top + self.px(self.size + 2),
+                right: rect.right - self.px(7),
+                bottom: rect.bottom,
+            });
+        }
+        let left = match self.mode {
+            2 => 32 + self.size,
+            3 => 48,
+            4 => 22 + self.settings.checkbox_gutter_96(),
+            6 => 55 + self.settings.checkbox_gutter_96(),
+            8 => 68,
+            _ => 22,
+        };
+        Some(RECT {
+            left: rect.left + self.px(left),
+            ..rect
+        })
     }
     fn px(&self, n: i32) -> i32 {
         (n as f32 * self.scale).round() as i32
@@ -134,9 +186,22 @@ impl Page {
         self.row = self
             .px(match self.mode {
                 1 => self.size + 21,
-                2 => self.size + 15,
-                3 => 33,
-                4 => 28,
+                2 => {
+                    self.size
+                        + if self.settings.enabled(Key::Compact) {
+                            5
+                        } else {
+                            15
+                        }
+                }
+                3 => {
+                    if self.settings.enabled(Key::Compact) {
+                        21
+                    } else {
+                        33
+                    }
+                }
+                4 => self.settings.details_row_pitch_96(),
                 6 => 56,
                 8 => 48,
                 _ => 28,
@@ -291,9 +356,29 @@ impl Page {
                 .round() as i32;
         let height = self.px(match self.mode {
             1 => self.size + 20 + (self.lines(index) - 1) * 15,
-            2 => self.size + 14,
-            3 => 32,
-            4 => 24,
+            2 => {
+                self.size
+                    + if self.settings.enabled(Key::Compact) {
+                        4
+                    } else {
+                        14
+                    }
+            }
+            3 => {
+                if self.settings.enabled(Key::Compact) {
+                    20
+                } else {
+                    32
+                }
+            }
+            4 => {
+                if self.settings.enabled(Key::Compact) {
+                    // Native UIA bounds overlap the next 21 px row by 1 px.
+                    22
+                } else {
+                    24
+                }
+            }
             6 => 52,
             8 => 49,
             _ => 24,
@@ -395,7 +480,7 @@ impl Page {
                 relative as usize / self.row.max(1) as usize
             }
         };
-        // Content tiles can overlap the next row by a pixel. The final exact
+        // Content and Compact Details can overlap the next row. The final exact
         // bounds check also excludes the gaps between icon cells and columns.
         let from_row = row_at(top).saturating_sub(1);
         let to_row = row_at(bottom - 1);
@@ -503,7 +588,7 @@ impl Page {
         }
         if key == VK_SPACE {
             if let Some(i) = self.cursor {
-                self.click(Some(i), ctrl, shift, count);
+                self.click(Some(i), ctrl || (self.checkboxes() && !shift), shift, count);
             }
             return true;
         }
@@ -855,7 +940,7 @@ impl Page {
         entries: &Arc<Vec<Entry>>,
         scale: f32,
         dark: bool,
-        _accent: u32,
+        accent: u32,
         mouse: POINT,
         focused: bool,
     ) -> Vec<(RECT, String)> {
@@ -1028,19 +1113,22 @@ impl Page {
             } else {
                 let offset = self.px(match self.mode {
                     2 | 3 => 32,
-                    4 => 4,
-                    6 => 4,
+                    4 | 6 => 4 + self.settings.checkbox_gutter_96(),
                     8 => 34,
                     _ => 4,
                 });
-                let top = rect.top
-                    + self.px(if self.mode == 4 {
-                        3
-                    } else if self.mode == 6 {
-                        2
-                    } else {
-                        7
-                    });
+                let top = if self.settings.enabled(Key::Compact) && matches!(self.mode, 2 | 3 | 4) {
+                    rect.top + (rect.bottom - rect.top - edge) / 2
+                } else {
+                    rect.top
+                        + self.px(if self.mode == 4 {
+                            3
+                        } else if self.mode == 6 {
+                            2
+                        } else {
+                            7
+                        })
+                };
                 RECT {
                     left: rect.left + offset,
                     top,
@@ -1182,6 +1270,21 @@ impl Page {
             if focused && self.cursor == Some(*index) {
                 DrawFocusRect(dc, &inset(rect, self.px(3), self.px(2)));
             }
+            if let Some(check) = self.checkbox_rect(*index) {
+                crate::paint::fill(dc, check, if dark { 0x303030 } else { 0xffffff }, 0);
+                let brush = CreateSolidBrush(COLORREF(if selected { accent } else { muted }));
+                FrameRect(dc, &check, brush);
+                DeleteObject(brush.into());
+                if selected {
+                    let pen = CreatePen(PS_SOLID, self.px(2).max(1), COLORREF(fg));
+                    let old = SelectObject(dc, pen.into());
+                    MoveToEx(dc, check.left + self.px(3), check.top + self.px(8), None);
+                    LineTo(dc, check.left + self.px(7), check.top + self.px(12));
+                    LineTo(dc, check.left + self.px(13), check.top + self.px(4));
+                    SelectObject(dc, old);
+                    DeleteObject(pen.into());
+                }
+            }
             hits.push((rect, format!("file:item:{index}")));
         }
         RestoreDC(dc, saved);
@@ -1314,6 +1417,161 @@ mod tests {
             failed: false,
         }));
         page.layout_measured = None;
+    }
+    #[test]
+    fn compact_rows_fit_icons_and_checkboxes_and_restore_standard_geometry() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut page = Page::default();
+            page.scale = scale;
+            page.body = RECT {
+                right: 1200,
+                bottom: 900,
+                ..Default::default()
+            };
+            page.count = 100;
+            let mut settings = Settings::default();
+            for (mode, size, standard_pitch, standard_height, compact_pitch, compact_height) in [
+                (4, 16, 28, 24, 21, 22),
+                (3, 16, 33, 32, 21, 20),
+                (2, 16, 31, 30, 21, 20),
+                (2, 32, 47, 46, 37, 36),
+                (1, 96, 117, 116, 117, 116),
+                (6, 48, 56, 52, 56, 52),
+                (8, 32, 48, 49, 48, 49),
+            ] {
+                settings.set(Key::Compact, 0);
+                settings.set(Key::ItemCheckboxes, 0);
+                page.set_settings(settings);
+                page.set_mode(mode, size);
+                let original = page.item_rect(0).unwrap();
+                assert_eq!(page.row, page.px(standard_pitch));
+                assert_eq!(original.bottom - original.top, page.px(standard_height));
+                settings.set(Key::Compact, 1);
+                settings.set(Key::ItemCheckboxes, 1);
+                page.set_settings(settings);
+                assert_eq!(page.row, page.px(compact_pitch));
+                let item = page.item_rect(0).unwrap();
+                assert_eq!(item.bottom - item.top, page.px(compact_height));
+                let check = page.checkbox_rect(0).unwrap();
+                assert!(check.left >= item.left && check.top >= item.top);
+                assert!(check.right <= item.right && check.bottom <= item.bottom);
+                if mode != 1 {
+                    assert!(check.right < page.label_rect(0).unwrap().left);
+                }
+                if mode == 4 {
+                    let second = page.item_rect(1).unwrap();
+                    assert!(item.bottom > second.top);
+                    assert_eq!(
+                        page.intersecting(
+                            POINT {
+                                x: item.left + 100,
+                                y: second.top
+                            },
+                            POINT {
+                                x: item.left + 110,
+                                y: item.bottom
+                            },
+                        ),
+                        BTreeSet::from([0, 1]),
+                        "the shared Compact edge must retain both native item bounds"
+                    );
+                }
+                settings.set(Key::Compact, 0);
+                settings.set(Key::ItemCheckboxes, 0);
+                page.set_settings(settings);
+                assert_eq!(page.item_rect(0), Some(original));
+            }
+        }
+    }
+    #[test]
+    fn checkbox_gestures_toggle_ranges_cancel_without_dragging_and_keep_body_drags() {
+        use super::super::input::{Input, Movement};
+        let mut page = Page::default();
+        page.body = RECT {
+            right: 1000,
+            bottom: 700,
+            ..Default::default()
+        };
+        page.count = 100;
+        let mut settings = Settings::default();
+        settings.set(Key::ItemCheckboxes, 1);
+        settings.set(Key::Compact, 1);
+        page.set_settings(settings);
+        let center = |rect: RECT| POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        };
+        let mut input = Input::default();
+        page.click(Some(2), false, false, 100);
+        let p = center(page.checkbox_rect(5).unwrap());
+        input.press(&mut page, p, Some(5), false, false, 100);
+        assert_eq!(page.selected, BTreeSet::from([2]));
+        input.finish_at(&mut page, p, 100);
+        assert_eq!(page.selected, BTreeSet::from([2, 5]));
+        input.press(&mut page, p, Some(5), true, false, 100);
+        input.finish_at(&mut page, p, 100);
+        assert_eq!(page.selected, BTreeSet::from([2]));
+        let q = center(page.checkbox_rect(8).unwrap());
+        input.press(&mut page, q, Some(8), false, true, 100);
+        input.finish_at(&mut page, q, 100);
+        assert_eq!(page.selected, BTreeSet::from([5, 6, 7, 8]));
+        input.press(&mut page, p, Some(5), false, false, 100);
+        assert!(matches!(
+            input.move_to(&mut page, POINT { x: p.x + 8, ..p }, (4, 4), 100),
+            Movement::Idle
+        ));
+        assert!(input.active());
+        input.finish_at(&mut page, p, 100);
+        assert_eq!(page.selected, BTreeSet::from([5, 6, 7, 8]));
+        input.press(&mut page, p, Some(5), false, false, 100);
+        input.cancel();
+        assert!(!input.finish(&mut page, 100));
+        input.press(&mut page, p, Some(5), false, false, 100);
+        input.finish_at(&mut page, POINT { x: p.x + 100, ..p }, 100);
+        assert_eq!(page.selected, BTreeSet::from([5, 6, 7, 8]));
+        let body = center(page.item_rect(5).unwrap());
+        input.press(&mut page, body, Some(5), false, false, 100);
+        assert_eq!(page.selected.len(), 4);
+        assert!(matches!(
+            input.move_to(
+                &mut page,
+                POINT {
+                    x: body.x + 8,
+                    ..body
+                },
+                (4, 4),
+                100
+            ),
+            Movement::Transfer { right: false }
+        ));
+        assert_eq!(page.selected.len(), 4);
+        page.cursor = Some(5);
+        page.key(VK_SPACE.0, false, false, 100);
+        assert_eq!(page.selected, BTreeSet::from([6, 7, 8]));
+        page.key(VK_SPACE.0, false, false, 100);
+        assert_eq!(page.selected, BTreeSet::from([5, 6, 7, 8]));
+    }
+    #[test]
+    fn changing_density_preserves_the_first_visible_item_and_selected_paths() {
+        let mut page = Page::default();
+        page.body = RECT {
+            right: 1000,
+            bottom: 700,
+            ..Default::default()
+        };
+        page.count = 1000;
+        page.layout();
+        page.click(Some(20), false, false, 1000);
+        page.wheel(-480);
+        let index = (page.scroll / f64::from(page.row)).floor() as usize;
+        let before = page.item_rect(index).unwrap();
+        page.visible.push((index, before));
+        let mut settings = Settings::default();
+        settings.set(Key::Compact, 1);
+        page.set_settings(settings);
+        assert_eq!(page.item_rect(index).unwrap().top, before.top);
+        assert_eq!(page.selected, BTreeSet::from([20]));
+        assert_eq!(page.cursor, Some(20));
     }
     #[test]
     fn explorer_selection_bounds_are_independent_of_the_grid_pitch() {

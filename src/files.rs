@@ -112,6 +112,7 @@ impl State {
         model.set_settings(settings);
         let mut page = view::Page::default();
         page.set_owner(owner);
+        page.set_settings(settings);
         if let Some(setting) = folder_view::load(&root.to_string_lossy()) {
             if setting.mode > 0 {
                 page.set_mode(setting.mode, setting.size);
@@ -147,6 +148,7 @@ impl State {
         self.page.pause();
         let root = self.model.root().to_path_buf();
         self.model.set_settings(settings);
+        self.page.set_settings(settings);
         if search {
             self.model.begin_search(root, owner);
         } else {
@@ -483,13 +485,13 @@ impl App {
         self.tick();
         InvalidateRect(Some(self.h), Some(&self.body()), false);
     }
-    pub unsafe fn files_release(&mut self) -> bool {
+    pub unsafe fn files_release(&mut self, point: POINT) -> bool {
         let Some(files) = &mut self.tabs[self.index].files else {
             return false;
         };
         if !files
             .input
-            .finish(&mut files.page, files.model.entries.len())
+            .finish_at(&mut files.page, point, files.model.entries.len())
         {
             return false;
         }
@@ -589,7 +591,7 @@ impl App {
             .position(|e| e.path.to_string_lossy().eq_ignore_ascii_case(path))?;
         files.page.ensure_visible(index);
         let files = self.tab().files.as_ref()?;
-        let rect = files.page.item_rect(index)?;
+        let rect = files.page.label_rect(index)?;
         let entry = &files.model.entries[index];
         Some((
             RECT {

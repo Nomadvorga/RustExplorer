@@ -187,10 +187,10 @@ impl Settings {
             && !dragged
             && clicks == if self.enabled(Key::SingleClick) { 1 } else { 2 }
     }
-    #[allow(dead_code)]
-    pub fn details_row_height_96(self) -> i32 {
+    /// Adjacent row origins; Compact item bounds are independently 22 px high.
+    pub fn details_row_pitch_96(self) -> i32 {
         if self.enabled(Key::Compact) {
-            20
+            21
         } else {
             28
         }
@@ -204,7 +204,6 @@ impl Settings {
             8
         }
     }
-    #[allow(dead_code)]
     pub fn checkbox_gutter_96(self) -> i32 {
         if self.enabled(Key::ItemCheckboxes) {
             24
@@ -212,7 +211,6 @@ impl Settings {
             0
         }
     }
-    #[allow(dead_code)]
     pub fn checkbox_rect(self, item: RECT, scale: f32) -> Option<RECT> {
         if !self.enabled(Key::ItemCheckboxes) || !scale.is_finite() || scale <= 0. {
             return None;
@@ -220,7 +218,9 @@ impl Settings {
         let inset = (4. * scale).round().max(1.) as i32;
         let edge = (16. * scale).round().max(1.) as i32;
         let left = item.left.saturating_add(inset);
-        let top = item.top.saturating_add(inset);
+        let top = item
+            .top
+            .saturating_add(inset.min((item.bottom - item.top - edge).max(0) / 2));
         let rect = RECT {
             left,
             top,
@@ -726,6 +726,12 @@ impl RowKind {
                 "Защищённые элементы имеют атрибуты «Скрытый» и «Системный». Для их показа также включите показ скрытых файлов.",
             Self::Check(Key::HideExtensions, _) =>
                 "Меняется только подпись зарегистрированного типа. Реальное имя файла и путь сохраняются.",
+            Self::Check(Key::Compact, _) =>
+                "Уменьшается интервал в режимах «Таблица», «Список» и «Мелкие значки» папок и поиска RustExplorer.",
+            Self::Check(Key::ItemCheckboxes, _) =>
+                "Флажки выбирают элементы папок и поиска RustExplorer. Пробел переключает выбор; Shift выбирает диапазон.",
+            Self::Check(Key::IconsOnly, _) =>
+                "В папках, поиске, Главной и Галерее RustExplorer загружаются только значки. Панель предпросмотра работает отдельно.",
             _ => "Изменения вступят в силу после нажатия «Применить» или «ОК».",
         }
     }
@@ -2018,9 +2024,9 @@ mod tests {
     #[test]
     fn compact_and_checkboxes_have_bounded_dpi_scaled_geometry() {
         let mut settings = Settings::default();
-        assert_eq!(settings.details_row_height_96(), 28);
+        assert_eq!(settings.details_row_pitch_96(), 28);
         settings.set(Key::Compact, 1);
-        assert_eq!(settings.details_row_height_96(), 20);
+        assert_eq!(settings.details_row_pitch_96(), 21);
         let row = RECT {
             left: 10,
             top: 20,

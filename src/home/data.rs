@@ -22,6 +22,7 @@ struct ImageKey {
     size: u64,
     folder: bool,
     scale: u32,
+    icons_only: bool,
 }
 
 impl Entry {
@@ -172,6 +173,7 @@ unsafe fn load(scale: f32, settings: options::Settings) -> Result<Vec<Entry>> {
                     size: metadata.len(),
                     folder,
                     scale: scale.to_bits(),
+                    icons_only: settings.enabled(options::Key::IconsOnly),
                 })
             });
             let pinned = item
@@ -227,11 +229,76 @@ pub struct Library {
     pub art: std::collections::HashMap<(usize, bool, i32), Option<preview::Bitmap>>,
     pending: Option<std::sync::mpsc::Receiver<Update>>,
     refresh: Option<(HWND, f32)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    icons_only: bool,
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub const READY: u32 = WM_APP + 44;
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+    #[test]
+    fn switching_image_policy_cannot_reuse_a_home_thumbnail_as_an_icon() {
+        let mut key = ImageKey {
+            path: "owned.png".into(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            size: 42,
+            folder: false,
+            scale: 1f32.to_bits(),
+            icons_only: false,
+        };
+        let mut images = HashMap::new();
+        images.insert(key.clone(), 1usize);
+        key.icons_only = true;
+        assert!(!images.contains_key(&key));
+        key.icons_only = false;
+        assert_eq!(images.get(&key), Some(&1));
+        let mut library = Library::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        library.pending = Some(rx);
+        library.entries.push(Entry {
+            name: "owned.png".into(),
+            path: "owned.png".into(),
+            location: String::new(),
+            date: String::new(),
+            folder: false,
+            pinned: false,
+            shared: false,
+            image: Some(preview::Bitmap(HBITMAP::default())),
+            image_key: Some(key),
+        });
+        let stop = library.stop.clone();
+        library.set_icons_only(true);
+        assert!(stop.load(std::sync::atomic::Ordering::Acquire));
+        assert!(tx.try_send(Update::Finished).is_err());
+        assert_eq!(library.entries[0].path, "owned.png");
+        assert!(library.entries[0].image.is_none());
+        assert!(!library.loaded);
+    }
+}
 impl Library {
+    fn set_icons_only(&mut self, icons_only: bool) {
+        if self.icons_only == icons_only {
+            return;
+        }
+        self.icons_only = icons_only;
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.pending = None;
+        self.refresh = None;
+        self.loaded = false;
+        for entry in &mut self.entries {
+            entry.image = None;
+        }
+    }
     pub fn invalidate_options(&mut self, h: HWND, scale: f32) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.set_icons_only(preferences::snapshot().enabled(options::Key::IconsOnly));
         // Disconnect the old generation; an in-flight Shell call cannot publish
         // stale labels or hidden items into the next snapshot.
         self.pending = None;
@@ -242,6 +309,8 @@ impl Library {
         self.request(h, scale);
     }
     pub fn request(&mut self, h: HWND, scale: f32) {
+        let settings = preferences::snapshot();
+        self.set_icons_only(settings.enabled(options::Key::IconsOnly));
         if self.pending.is_some() {
             // A refresh may follow a Shell change while the current snapshot is
             // still loading. Keep the latest request for a fresh pass afterward.
@@ -261,9 +330,13 @@ impl Library {
             }
         }
         let owner = h.0 as usize;
-        let settings = preferences::snapshot();
+        self.stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = self.stop.clone();
         std::thread::spawn(move || unsafe {
             let publish = |update| {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
                 if tx.send(update).is_err() {
                     return false;
                 }
@@ -308,14 +381,21 @@ impl Library {
                 let mut first_image = true;
                 let mut last_publish = std::time::Instant::now();
                 for (index, path, folder) in requests {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
                     let size = (if folder { 48. } else { 32. } * scale).round() as i32;
+                    let icon = folder || settings.enabled(options::Key::IconsOnly);
+                    diagnostics::trace(format!(
+                        "Home media extract: icons_only={icon} path={path}"
+                    ));
                     let image = location::item(&path)
                         .and_then(|item| item.cast::<IShellItemImageFactory>().ok())
                         .and_then(|factory| {
                             factory
                                 .GetImage(
                                     SIZE { cx: size, cy: size },
-                                    if folder {
+                                    if icon {
                                         SIIGBF_ICONONLY
                                     } else {
                                         SIIGBF_RESIZETOFIT

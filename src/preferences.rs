@@ -61,6 +61,9 @@ pub fn capabilities() -> Capabilities {
         Key::ShowProtected,
         Key::HideExtensions,
         Key::SearchSystemFolders,
+        Key::Compact,
+        Key::ItemCheckboxes,
+        Key::IconsOnly,
     ])
 }
 
@@ -132,8 +135,13 @@ impl App {
             || before.value(Key::HideExtensions) != settings.value(Key::HideExtensions);
         let search = visibility
             || before.value(Key::SearchSystemFolders) != settings.value(Key::SearchSystemFolders);
+        let media = before.value(Key::IconsOnly) != settings.value(Key::IconsOnly);
         for tab in &mut self.tabs {
             let searching = tab.results.is_some();
+            if let Some(files) = &mut tab.files {
+                files.page.set_settings(settings);
+                files.model.set_settings(settings);
+            }
             if (searching && (search || labels)) || (!searching && (visibility || labels)) {
                 if let Some(files) = &mut tab.files {
                     tab.results.take();
@@ -150,7 +158,7 @@ impl App {
                 let _ = worker.send(Some(paths));
             }
         }
-        if visibility || labels {
+        if visibility || labels || media {
             if self.tabs.iter().any(|t| t.is_home()) {
                 self.library.invalidate_options(self.h, self.scale);
             }

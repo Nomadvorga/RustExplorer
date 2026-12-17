@@ -4,6 +4,13 @@ use std::collections::BTreeSet;
 use windows::Win32::{Foundation::*, Graphics::Gdi::*};
 
 pub enum Gesture {
+    Checkbox {
+        start: POINT,
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+        cancelled: bool,
+    },
     Item {
         start: POINT,
         index: usize,
@@ -42,6 +49,16 @@ impl Input {
         count: usize,
     ) {
         self.gesture = Some(if let Some(index) = index {
+            if page.checkbox_hit(index, point) {
+                self.gesture = Some(Gesture::Checkbox {
+                    start: point,
+                    index,
+                    ctrl,
+                    shift,
+                    cancelled: false,
+                });
+                return;
+            }
             let defer = ctrl || (!shift && page.selected.contains(&index));
             if !defer {
                 page.click(Some(index), ctrl, shift, count);
@@ -96,6 +113,13 @@ impl Input {
             return Movement::Idle;
         };
         match gesture {
+            Gesture::Checkbox {
+                start, cancelled, ..
+            } => {
+                *cancelled |= (point.x - start.x).abs() >= threshold.0
+                    || (point.y - start.y).abs() >= threshold.1;
+                Movement::Idle
+            }
             Gesture::Item {
                 start,
                 index,
@@ -147,6 +171,15 @@ impl Input {
             return false;
         };
         match gesture {
+            Gesture::Checkbox {
+                index,
+                ctrl,
+                shift,
+                cancelled: false,
+                ..
+            } => {
+                page.click(Some(index), ctrl || !shift, shift, count);
+            }
             Gesture::Item {
                 index,
                 ctrl,
@@ -158,6 +191,15 @@ impl Input {
             _ => {}
         }
         true
+    }
+    pub fn finish_at(&mut self, page: &mut Page, point: POINT, count: usize) -> bool {
+        if let Some(Gesture::Checkbox {
+            index, cancelled, ..
+        }) = &mut self.gesture
+        {
+            *cancelled |= !page.checkbox_hit(*index, point);
+        }
+        self.finish(page, count)
     }
     pub fn cancel(&mut self) {
         self.gesture = None;

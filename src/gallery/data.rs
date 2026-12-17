@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::windows::fs::MetadataExt,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -52,6 +52,7 @@ struct Snapshot {
 unsafe fn enumerate(
     previous: Vec<Entry>,
     settings: options::Settings,
+    stop: &AtomicBool,
     publish: impl Fn(Snapshot) -> bool,
 ) -> Result<()> {
     let started = Instant::now();
@@ -70,6 +71,9 @@ unsafe fn enumerate(
     let mut known = HashSet::new();
     let mut extensions = options::ExtensionCache::default();
     loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut slot = [None];
         items.Next(&mut slot, None)?;
         let Some(item) = slot[0].take() else { break };
@@ -125,7 +129,8 @@ unsafe fn enumerate(
                 .filter(|v| *v > 0)
         };
         let dimensions = dimension(width_key.as_ref()).zip(dimension(height_key.as_ref()));
-        if (date.is_none() || dimensions.is_none())
+        if !settings.enabled(options::Key::IconsOnly)
+            && (date.is_none() || dimensions.is_none())
             && metadata.file_attributes() & (FILE_ATTRIBUTE_OFFLINE.0 | 0x00400000 | 0x00040000)
                 == 0
         {
@@ -178,6 +183,9 @@ unsafe fn enumerate(
         .map(|(i, e)| (e.path.clone(), i))
         .collect();
     for (path, missing_date, missing_dimensions) in enrich {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Ok(item) =
             SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(&path), None)
         else {
@@ -197,7 +205,7 @@ unsafe fn enumerate(
                 }
             }
         }
-        if missing_dimensions {
+        if missing_dimensions && !stop.load(Ordering::Acquire) {
             if let Some((w, h)) = width_key
                 .as_ref()
                 .and_then(|k| item.GetUInt32(k).ok())
@@ -225,6 +233,8 @@ struct Request {
     path: String,
     stamp: (u64, u64),
     edge: i32,
+    icons_only: bool,
+    generation: usize,
 }
 struct Completed {
     request: Request,
@@ -242,6 +252,7 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     owner: AtomicUsize,
+    generation: AtomicUsize,
 }
 
 struct Cached {
@@ -260,6 +271,8 @@ pub struct Library {
     pub error: bool,
     pub revision: u64,
     loader: Option<mpsc::Receiver<Result<Snapshot>>>,
+    collection_stop: Arc<AtomicBool>,
+    reload_metadata: bool,
     reload: bool,
     checked: Instant,
     shared: Arc<Shared>,
@@ -269,6 +282,8 @@ pub struct Library {
     clock: u64,
     owner: usize,
     plan: Vec<usize>,
+    icons_only: bool,
+    generation: usize,
 }
 
 impl Default for Library {
@@ -281,6 +296,8 @@ impl Default for Library {
             error: false,
             revision: 0,
             loader: None,
+            collection_stop: Arc::new(AtomicBool::new(false)),
+            reload_metadata: false,
             reload: false,
             checked: Instant::now() - Duration::from_secs(60),
             shared,
@@ -290,11 +307,38 @@ impl Default for Library {
             clock: 0,
             owner: 0,
             plan: vec![],
+            icons_only: false,
+            generation: 0,
         }
     }
 }
 
 impl Library {
+    fn cancel_collection(&mut self) {
+        self.collection_stop.store(true, Ordering::Release);
+        self.loader = None;
+        self.reload = false;
+    }
+    fn set_icons_only(&mut self, icons_only: bool) {
+        if self.icons_only == icons_only {
+            return;
+        }
+        self.icons_only = icons_only;
+        self.cancel_collection();
+        self.loaded = false;
+        // Icons-only collections skip slow dimensions/date enrichment. Rebuild
+        // metadata on a policy switch rather than reusing that partial snapshot.
+        self.reload_metadata = true;
+        self.generation = self.generation.wrapping_add(1);
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared
+            .generation
+            .store(self.generation, Ordering::Release);
+        queue.jobs.clear();
+        queue.active.clear();
+        self.cache.clear();
+        self.plan.clear();
+    }
     fn start_workers(&mut self) {
         let Some(tx) = self.sender.take() else { return };
         // Two STAs bound simultaneous decodes. No Shell interface crosses threads.
@@ -327,10 +371,14 @@ impl Library {
                             queue.active.insert(request.path.clone());
                             request
                         };
-                        let image = thumbnail(&request.path, request.edge);
+                        if request.generation != shared.generation.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let image = thumbnail(&request.path, request.edge, request.icons_only);
                         let current = {
                             let q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                             !q.stop
+                                && request.generation == shared.generation.load(Ordering::Acquire)
                         };
                         if current {
                             if tx.send(Completed { request, image }).is_err() {
@@ -350,6 +398,7 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
+        self.collection_stop.store(true, Ordering::Release);
         let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.stop = true;
         queue.jobs.clear();
@@ -357,10 +406,132 @@ impl Drop for Library {
     }
 }
 
-unsafe fn thumbnail(path: &str, edge: i32) -> Option<preview::Bitmap> {
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+    #[test]
+    fn icons_only_retires_pending_cache_and_late_results_without_losing_collection() {
+        let mut library = Library::default();
+        library.entries.push(Entry {
+            path: "owned.png".into(),
+            name: "owned.png".into(),
+            date: 0,
+            year: 2026,
+            month: 12,
+            aspect: 1.5,
+            stamp: (17, 42),
+        });
+        let tx = library.sender.take().unwrap();
+        let (collection_tx, collection_rx) = mpsc::sync_channel(2);
+        library.loader = Some(collection_rx);
+        let old_collection = library.collection_stop.clone();
+        let old = Request {
+            path: "owned.png".into(),
+            stamp: (17, 42),
+            edge: 96,
+            icons_only: false,
+            generation: 0,
+        };
+        library
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .jobs
+            .push_back(old.clone());
+        library.cache.insert(
+            "owned.png".into(),
+            Cached {
+                image: None,
+                stamp: (17, 42),
+                bytes: 0,
+                edge: 96,
+                used: 0,
+                scaled: None,
+                arrived: Instant::now(),
+            },
+        );
+        library.set_icons_only(true);
+        assert!(old_collection.load(Ordering::Acquire));
+        assert!(collection_tx
+            .try_send(Ok(Snapshot {
+                entries: vec![],
+                complete: true
+            }))
+            .is_err());
+        assert!(library.reload_metadata);
+        assert_eq!(library.entries.len(), 1);
+        assert!(library.cache.is_empty());
+        assert!(library.shared.queue.lock().unwrap().jobs.is_empty());
+        library.prioritize(&[(0, 96)], false);
+        let icons = library
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .jobs
+            .front()
+            .unwrap()
+            .clone();
+        assert!(icons.icons_only);
+        assert_eq!(icons.generation, 1);
+        library
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .active
+            .insert("owned.png".into());
+        assert!(tx
+            .send(Completed {
+                request: old.clone(),
+                image: None
+            })
+            .is_ok());
+        assert!(!library.receive());
+        assert!(library.cache.is_empty());
+        assert!(library
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .active
+            .contains("owned.png"));
+        library.set_icons_only(false);
+        assert!(tx
+            .send(Completed {
+                request: icons,
+                image: None
+            })
+            .is_ok());
+        assert!(tx
+            .send(Completed {
+                request: old,
+                image: None
+            })
+            .is_ok());
+        assert!(!library.receive());
+        assert!(library.cache.is_empty());
+        library.prioritize(&[(0, 96)], false);
+        let queue = library.shared.queue.lock().unwrap();
+        assert!(!queue.jobs.front().unwrap().icons_only);
+        assert_eq!(queue.jobs.front().unwrap().generation, 2);
+    }
+}
+
+unsafe fn thumbnail(path: &str, edge: i32, icons_only: bool) -> Option<preview::Bitmap> {
+    diagnostics::trace(format!(
+        "Gallery media extract: icons_only={icons_only} path={path}"
+    ));
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
     let size = SIZE { cx: edge, cy: edge };
+    if icons_only {
+        return factory
+            .GetImage(size, SIIGBF_ICONONLY)
+            .ok()
+            .map(preview::Bitmap);
+    }
     let cached = factory
         .GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY)
         .ok();
@@ -392,8 +563,8 @@ fn bitmap_bytes(image: &preview::Bitmap) -> usize {
 
 impl Library {
     pub fn invalidate_options(&mut self, h: HWND) {
-        self.loader = None;
-        self.reload = false;
+        self.set_icons_only(preferences::snapshot().enabled(options::Key::IconsOnly));
+        self.cancel_collection();
         self.plan.clear();
         // Keep the previous snapshot so every page can remap its selected paths
         // and visible anchor when the fresh collection is published.
@@ -401,6 +572,7 @@ impl Library {
         self.request(h, true);
     }
     pub fn request(&mut self, h: HWND, force: bool) {
+        self.set_icons_only(preferences::snapshot().enabled(options::Key::IconsOnly));
         self.start_workers();
         self.owner = h.0 as usize;
         self.shared.owner.store(self.owner, Ordering::Relaxed);
@@ -415,14 +587,23 @@ impl Library {
         let (tx, rx) = mpsc::sync_channel(2);
         self.loader = Some(rx);
         let owner = self.owner;
-        let previous = self.entries.clone();
+        let previous = if std::mem::take(&mut self.reload_metadata) {
+            vec![]
+        } else {
+            self.entries.clone()
+        };
+        self.collection_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.collection_stop.clone();
         let settings = preferences::snapshot();
         let _ = std::thread::Builder::new()
             .name("gallery-collection".into())
             .spawn(move || unsafe {
                 let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                 let result = if initialized {
-                    enumerate(previous, settings, |snapshot| {
+                    enumerate(previous, settings, &stop, |snapshot| {
+                        if stop.load(Ordering::Acquire) {
+                            return false;
+                        }
                         if tx.send(Ok(snapshot)).is_err() {
                             return false;
                         }
@@ -483,6 +664,9 @@ impl Library {
             let Ok(done) = self.images.try_recv() else {
                 break;
             };
+            if done.request.generation != self.generation {
+                continue;
+            }
             self.shared
                 .queue
                 .lock()
@@ -563,6 +747,8 @@ impl Library {
                 path: entry.path.clone(),
                 stamp: entry.stamp,
                 edge: *edge,
+                icons_only: self.icons_only,
+                generation: self.generation,
             });
             if queue.jobs.len() >= 80 {
                 break;
@@ -639,6 +825,44 @@ impl Library {
         let h = rect.bottom - rect.top;
         if w < 1 || h < 1 {
             return false;
+        }
+        if self.icons_only {
+            let mut object = BITMAP::default();
+            if GetObjectW(
+                image.0.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut object as *mut BITMAP).cast()),
+            ) == 0
+            {
+                return false;
+            }
+            let iw = object.bmWidth.max(1);
+            let ih = object.bmHeight.abs().max(1);
+            let ratio = (w as f32 / iw as f32).min(h as f32 / ih as f32).min(1.);
+            let dw = (iw as f32 * ratio).round() as i32;
+            let dh = (ih as f32 * ratio).round() as i32;
+            let old = SelectObject(source, image.0.into());
+            let result = GdiAlphaBlend(
+                dc,
+                rect.left + (w - dw) / 2,
+                rect.top + (h - dh) / 2,
+                dw,
+                dh,
+                source,
+                0,
+                0,
+                iw,
+                ih,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            )
+            .as_bool();
+            SelectObject(source, old);
+            return result;
         }
         if cached.scaled.is_none()
             || (!reflow

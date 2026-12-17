@@ -2,7 +2,7 @@
 
 This work integrates the app-owned General / View / Search property sheet into RustExplorer. Both More > Options routes use it: custom filesystem/search tabs and the Shell-hosted namespace route. The original integration was based on v0.1.4.3 (`9143c2a`); the combined implementation preserves v0.1.4.7 asynchronous geometry and native left/right OLE transfers.
 
-Four preferences are enabled: hidden items, protected hidden items, registered filename extensions, and recursive search through system folders. The other twelve persisted keys remain disabled because their host behavior is incomplete. A module helper or saved value alone does not enable a feature.
+Seven preferences are enabled: hidden items, protected hidden items, registered filename extensions, recursive search through system folders, compact density, item selection checkboxes, and icons instead of thumbnails. The other nine persisted keys remain disabled because their host behavior is incomplete. The three presentation preferences are released separately from the four-preference base integration.
 
 ## Behavior and scope
 
@@ -29,9 +29,9 @@ Home and Gallery filter filesystem items returned by their Shell collection prov
 | `ShowHidden` | Off | **Enabled** | Filesystem listings/search, filesystem sidebar/breadcrumb children; collection filtering is provider bounded. |
 | `ShowProtected` | Off | **Enabled** | Independent hidden+system gate; native confirmation before enabling. Both visibility switches are required. |
 | `HideExtensions` | On | **Enabled** | Worker labels, UIA, type selection, preview and safe rename for filesystem/search items. Virtual views remain Windows controlled. |
-| `Compact` | Off | Disabled | Measure native compact geometry and integrate layout, hit/rename/UIA bounds, scroll anchoring and DPI. Existing zoom geometry is untouched. |
-| `ItemCheckboxes` | Off | Disabled | Complete custom layout, selection/drag input, painting and UIA Toggle semantics. The existing Shell-only menu is not this app preference. |
-| `IconsOnly` | Off | Disabled | Cancel/invalidate thumbnail work and map supported providers. |
+| `Compact` | Off | **Enabled** | Denser Details/List/Small icons in filesystem/search tabs. Item heights and row pitches at 96 DPI follow a paired native measurement; checkboxes, other DPI, interpolated icon sizes and navigation density have narrower scope. |
+| `ItemCheckboxes` | Off | **Enabled** | Visible checkboxes in all custom filesystem/search modes, pointer/Space/Ctrl/Shift selection, captured cancellation and UIA checkbox children with Toggle. Home/Gallery selection controls and virtual views retain their existing behavior. |
+| `IconsOnly` | Off | **Enabled** | Filesystem/search, Home and Gallery image workers/cache generations. Cached and late thumbnails are retired; new work requests only icons. The explicit Preview pane remains independent. |
 | `FullPathTitle` | Off | Disabled | Update native title on navigation/Apply with sensible namespace labels. |
 | `StatusBar` | On | Disabled | Integrate viewport/chrome layout, painting and accessibility. |
 | `ColorFiles` | Off | Disabled | Render NTFS attribute colors with selection/high-contrast precedence. |
@@ -55,6 +55,12 @@ Options and association changes are deferred during a captured filesystem pointe
 
 Both the streaming name packet and settled immutable-model paths in `files/geometry.rs` measure `Entry.label`. A settings/association refresh invalidates the Page generation, cancelling old measurements and cached tickets. The asynchronous worker, bounded requests, viewport priority, scroll anchoring and provisional geometry remain in place; changing label policy never restores a synchronous whole-folder text scan.
 
+Compact and checkbox Apply updates every existing filesystem/search page without restarting enumeration or changing selected paths. Density changes keep the first visible item anchored when the scroll range permits. At 96 DPI Compact uses the native measured item height/pitch: Details 22/21 px, List 20/21 px, and Small icons with sixteen-pixel icons 20/21 px. Details deliberately preserves the native one-pixel overlap between item bounds; rectangle selection includes both bounds at that shared edge. For other small-icon sizes the app uses `(icon size + 4)/(icon size + 5)` px, which remains an interpolation. Large icon grids, Tiles and Content retain their current density. With Compact off all existing layout formulas remain on their original branches. The custom navigation tree retains its current spacing; enabled native checkbox offsets, text/icon raster alignment and other DPI have not been matched by this measurement.
+
+Each checkbox is a child of its path-based UIA list item and exposes `IToggleProvider`, current state, bounds, name and ToggleState property changes. Pointer checkboxes toggle on release, preserve the existing group, use Shift for an anchor range and Ctrl for additive toggling. Space toggles the focused item. Pressing a checkbox captures the pointer and freezes model/options application until release or cancellation; crossing the drag threshold cancels the toggle without transferring a file drag. File-body gestures retain the existing drag threshold and group-preserving behavior. Rename placement starts after the checkbox/icon gutter.
+
+`files::view::Page::set_settings(Settings)` owns presentation policy and calls the media policy invalidator. Filesystem media requests and Gallery image requests carry generations, queued work/cache entries are invalidated on policy changes, and late results are rejected even after switching back. Home uses a cancelled collection receiver and an image-cache key including `IconsOnly`. Already executing Shell calls cannot be interrupted; their results are discarded and remaining work is cancelled. New Icons-only requests never enter the thumbnail extraction branch. Gallery also skips slow property enrichment while icons-only is selected, cancels retired collection workers between items, and rebuilds metadata after a policy switch so turning thumbnails back on restores enrichment. The app does not change Shell-hosted virtual namespace presentation or suppress images in the explicitly opened Preview pane.
+
 ## Original evidence
 
 Reference root: `C:\Users\PC\RustExplorer-References\parity-20261217` (read-only for this work).
@@ -69,6 +75,10 @@ Reference root: `C:\Users\PC\RustExplorer-References\parity-20261217` (read-only
 
 The RustyFiles reference snapshot (`8cf5c754`) was read-only. No reference builds, runs or mutations were performed. Matching the reference's hidden/system semantics is not a substitute for an additional original-Explorer fixture experiment.
 
+The saved corpus contains the native Compact registry definition but no measured compact geometry. The bounded `tools/options-native-density-probe.ps1` launch used an owned `RustParity*` desktop, its own fixture and frame lookup, and read-only inherited settings. It did not write Explorer preferences. The first attempt failed to attach the hidden Explorer input queue before collecting measurements. After correcting the probe's zero-handle check, the second attempt measured inherited standard geometry: Small icons 308×30 px / 31 px pitch, List 140×32 px / 33 px pitch, Details 598×24 px / 28 px pitch. `UseCompactMode` was absent, so this run establishes no compact result. Evidence is under `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-followup\native-density-02` (`measurements.csv`, `run.json`, initial UIA tree and four captures). The failed attempt's log is retained alongside it. No main-desktop input was used.
+
+A later paired native experiment is separate from the frozen corpus: `C:\Users\PC\RustExplorer-References\compact-20261217T042112\COMPACT-HANDOFF.md`. It applied the actual Compact checkbox through an owned Explorer window and verified it in a reopened Options dialog. At 96 DPI, Details changes from 598×24 px / 28 px pitch to 598×22 px / 21 px pitch; List changes from 126×32 / 33 to 126×20 / 21, with its 136 px column pitch unchanged; Small icons changes from 308×30 / 31 to 308×20 / 21, with its 309 px column pitch unchanged. The other five view-mode pairs retain their bounds and pitches. Widths are fixture/window dependent. This experiment also observed a denser native navigation tree, which the custom sidebar does not yet implement. Native item checkboxes stayed disabled, so their offsets remain unmeasured. All 81 capture hashes and 48 unchanged fixture files passed validation; the prior unchecked Compact state and exact absence of `UseCompactMode`, owned view state, cursor and foreground were restored before window closure.
+
 ## Original integration validation and reproduction
 
 All application builds and checks use an external target directory; primary compiled sources and the release version are untouched:
@@ -80,7 +90,7 @@ cargo test --offline --target-dir $target -- --test-threads=1
 cargo build --offline --target-dir $target
 ```
 
-The application suite passed **63 tests, 0 failed, 5 ignored**, followed by a successful warning-free debug build. The test suite includes ordinary listings under all visibility/label combinations, all sixteen search policy combinations compared across scanner/index/Everything candidate filtering, stale-policy index reuse, original name/path retention, cancellation/backpressure, sidebar branch pruning/stale-snapshot rejection, and selection/cursor restoration across partial listing/search batches. A subsequent targeted pass repeated each search policy on its warm path and changed only labels while reusing the scope. Everything candidate checks do not require or claim a live Everything service integration pass. Existing ignored live-provider/benchmark tests remain explicitly separate.
+The original `b38b341` application suite passed **63 tests, 0 failed, 5 ignored**, followed by a successful warning-free debug build. The test suite includes ordinary listings under all visibility/label combinations, all sixteen search policy combinations compared across scanner/index/Everything candidate filtering, stale-policy index reuse, original name/path retention, cancellation/backpressure, sidebar branch pruning/stale-snapshot rejection, and selection/cursor restoration across partial listing/search batches. A subsequent targeted pass repeated each search policy on its warm path and changed only labels while reusing the scope. Everything candidate checks do not require or claim a live Everything service integration pass. Existing ignored live-provider/benchmark tests remain explicitly separate.
 
 Run the real application integration check on an owned hidden desktop:
 
@@ -92,15 +102,15 @@ $env:RE_UI_OUT = "$env:LOCALAPPDATA\Temp\opencode\rustexplorer-options-integrati
 
 The GUI script uses a unique OptionsTests record and owned filesystem fixture; it never changes global Explorer preferences. It checks both menu routes, unsupported controls, Apply/Cancel/reopen, hidden/protected confirmation, extension labels via UIA, active/inactive search/listing refresh, a second application process, path-based selection, rename suffix safety, preview capture, the native failed-save popup/draft/retry path, and deferred external settings changes during captured rectangle selection. It closes only its own processes and removes its fixture and settings key. Evidence includes `checks.csv`, `trace.txt`, applied listing/search captures, the dialog from a Shell namespace, preview, and save-error captures. The localized save-error button is resolved from its live native controls, without assuming an English caption or control ID.
 
-Run the complete input/scroll/geometry regression set with an explicit isolated baseline:
+Run the complete input/scroll/geometry regression set with an explicit isolated baseline (the runner now includes `options-view` as well):
 
 ```powershell
 .\tools\options-regression-check.ps1
 ```
 
-The runner invokes each suite on a separate owned hidden desktop and cleans its isolated baseline and fixture-specific view records. Regression evidence is under `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-regressions`, with `summary.csv`, per-suite check CSVs, measurements and captures.
+The runner invokes each suite on a separate owned hidden desktop and cleans its isolated baseline and fixture-specific view records. The original four-preference evidence is under `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-regressions`, with `summary.csv`, per-suite check CSVs, measurements and captures.
 
-| Final GUI suite | Passed | Failed |
+| Original `b38b341` GUI suite | Passed | Failed |
 | --- | ---: | ---: |
 | Options integration, including the added external-change gesture checks | 60 | 0 |
 | Native file operations and view transitions | 65 | 0 |
@@ -111,9 +121,41 @@ The runner invokes each suite on a separate owned hidden desktop and cleans its 
 
 The rectangle suite verifies that a filesystem update cannot change row indices while a gesture is captured and appears after release with selection preserved. The options suite additionally verifies that an external settings reload waits during capture, applies after release or Escape, and preserves selected paths. The immediate-scroll suite verifies movement before the wheel call returns, fractional detents, direction reversal, burst distance and clamping. Zoom checks use the read-only original-Explorer measurements and retain the strict geometry comparison: all 392 rows in `zoom-parity/comparison.csv` have zero width, height, column-pitch and row-pitch error; the run saved 47 screenshots. After adding the six gesture assertions, only the options-integration suite needed rerunning; the other four suites passed against the same application binary.
 
-The standalone module checks remain available through `tools/options-check.ps1 -Ui`. The final run passed thirteen logic/storage tests and one explicitly invoked native test containing five property-sheet scenarios: Cancel without write, Apply then Cancel, page Defaults, unsupported-control rejection, and keyboard radio groups. Its logs and page captures are under `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-check-final`.
+The standalone module checks remain available through `tools/options-check.ps1 -Ui`. The original integration passed thirteen logic/storage tests and one explicitly invoked native test containing five property-sheet scenarios: Cancel without write, Apply then Cancel, page Defaults, unsupported-control rejection, and keyboard radio groups. Its logs and page captures are under `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-check-final`.
 
-DPI/high-contrast, screen-reader pattern fidelity, other Windows versions, live Everything service behavior, full Home/Gallery interaction, and arbitrary virtual namespaces remain outside the verified scope. The integration GUI run covers filesystem/search behavior; expanded sidebar refresh is covered by the unit test rather than a separate GUI traversal. Disabled keys must stay disabled until their host behavior and application checks are complete.
+### Original presentation follow-up evidence
+
+The original follow-up on `b38b341`, before merging asynchronous geometry, passed **70 tests, 0 failed, 5 ignored** with a warning-free debug build. Its seven added tests cover Compact geometry/check bounds at 100/125/150/200% model scale, density anchoring, pointer/keyboard modifier/cancellation/drag behavior, filesystem media policy over all supported thumbnail formats and icon sizes, stale results across repeated policy changes, Home image identity/cancelled receivers, and Gallery cache/collection cancellation without losing the last snapshot. These scale checks validate arithmetic and containment; they are not native DPI or full-pixel comparisons.
+
+The focused `tools/options-view-check.ps1` run passes **49 GUI assertions**. Its real app proof includes Cancel, Apply, Cancel after Apply, reopening, enabled/disabled preferences in newly launched processes, active search/inactive listing/other-process refresh, path-preserving selection, UIA Toggle state, mouse/Space/Ctrl/Shift behavior, drag-threshold/Escape/double-click cancellation, rename gutter and original filename, frozen options/listing updates during checkbox capture, rejected Toggle during capture, disabled stale providers, checkbox containment in all eight modes, and visible thumbnail replacement/restoration. The owned PNG had 8,640 matching colored pixels before Icons only, 0 while enabled, and 8,384 after disabling it. The enabled generation recorded no thumbnail extraction requests.
+
+The original complete regression run, `regressions-final-serial`, passed all six suites against that same pre-merge binary:
+
+| Follow-up GUI suite | Passed | Failed |
+| --- | ---: | ---: |
+| Options integration | 60 | 0 |
+| Compact, item checkboxes and Icons only | 49 | 0 |
+| Native file operations and view transitions | 65 | 0 |
+| Rectangle selection and deferred filesystem updates | 26 | 0 |
+| Immediate scrolling | 25 | 0 |
+| Strict native zoom, geometry and persistence | 854 | 0 |
+| **Total** | **1,079** | **0** |
+
+All **392** rows in its `zoom-parity/comparison.csv` have zero width, height, column-pitch and row-pitch difference. Its `zoom-parity/frames` contains 47 mode/size captures and two List scroll captures. These are standard-density comparisons against the saved native corpus; they do not establish Compact parity or .7 integration behavior.
+
+Reproduce that focused suite after building:
+
+```powershell
+$env:RE_EXE = "$target\debug\RustExplorer.exe"
+$env:RE_UI_OUT = "$env:LOCALAPPDATA\Temp\opencode\rustexplorer-options-followup\view-options"
+.\tools\ui-isolated.ps1 -Script .\tools\options-view-check.ps1 -Log "$env:RE_UI_OUT.log"
+```
+
+Evidence root: `C:\Users\PC\AppData\Local\Temp\opencode\rustexplorer-options-followup`. `application-tests-final.log`, `build-final.log`, `tested-sources.csv` and `validation-build.json` identify the final source/binary; `view-options-final` contains the 49 checks, measurements, trace and four screenshots. `regressions-final-serial/summary.csv` and each suite's `checks.csv` record the complete final regression result, with the repeated thumbnail proof in `regressions-final-serial/options-view`. `standalone-final` repeats all thirteen logic/storage tests and the explicitly invoked five-scenario native property-sheet test successfully against this final module. Home/Gallery worker policy and cancellation are implemented and unit tested; the PNG GUI extraction/pixel proof covers filesystem views, not live Home/Gallery collection items.
+
+An intermediate full repeat in `regressions-final` stopped in native-files after eight passing assertions when UIA `FindAll` threw an unrecognized-error exception during a view transition. No failed native-files assertion was recorded before that traversal error. The interrupted run and its diagnostics are retained separately from the subsequent serial repeat.
+
+High-contrast, screen-reader event delivery/fidelity, other Windows versions, live Everything service behavior, full Home/Gallery interaction, and arbitrary virtual namespaces remain outside the verified scope. Checkbox Toggle/state, bounds, stale references and capture rejection have the focused GUI coverage above; native DPI comparisons and broader screen-reader behavior are not claimed. The integration GUI run covers filesystem/search behavior; expanded sidebar refresh is covered by the unit test rather than a separate GUI traversal. Disabled keys must stay disabled until their host behavior and application checks are complete.
 
 ## Combined integration on v0.1.4.7
 
@@ -125,8 +167,18 @@ The independent focused source proof passed **168 checks and 1,454 exact rectang
 
 The final v0.1.4.8 PE build repeated all **77 release tests**, then passed **65 Options and 65 native-file GUI assertions**. The final-build evidence is under `release-0.1.4.8-final-hidden` beside the other parity artifacts.
 
+## Combined presentation validation
+
+The presentation preferences are merged with the asynchronous Page and native left/right OLE implementation. The combined release suite passed **84 tests, 0 failed, 5 ignored**. This includes the seven presentation tests and the displayed-label GDI worker test. The two existing probe-only dead-code warnings remain; there are no new compiler warnings.
+
+After adopting the paired native Compact measurements, the updated binary passed **52 presentation, 26 rectangle and 25 instant-scroll assertions**, including all three measured Compact row modes. Evidence: `C:\Users\PC\RustExplorer-References\parity-20261217\options-presentation-measured-compact`.
+
 ## Integration notes
 
-The integration preserves asynchronous geometry and both left- and right-button OLE from v0.1.4.7. Application construction/message routing, filesystem input/pumping and sidebar visibility use the same preference snapshot.
+`Page::set_settings(Settings)` applies presentation policy to existing and newly created filesystem/search tabs. Compact and checkbox changes invalidate the existing asynchronous generation and preserve the viewport anchor. `Page::paint` retains its immutable `Arc<Vec<Entry>>` source, sparse metrics, bounded streaming packets and cancellable worker. Both name sources measure `Entry.label`; operations retain original names and paths.
 
-New tabs receive the current options snapshot; modal Options opens outside App borrows. Pending options and queue draining share the pointer/scrollbar/OLE freeze, then restore selection by full path after READY posts on release/cancel. The change does not replace or reset the mode/zoom persistence introduced in .2.
+Both left- and right-button release handlers pass the release point to `Input::finish_at`. Checkbox presses remain captured until release/cancel, reject release outside the checkbox, and do not start a file transfer. File-body gestures retain the initiating button, deferred group selection and native OLE source. Model/search mutation, Options, association changes and UIA mutations use the captured-input/scrollbar/external-OLE freeze guards; release, cancellation and unfreeze post deferred work.
+
+`Media::set_icons_only` adds policy generations around the existing requested-size bitmap/icon extraction, alpha conversion, cloud-cache restrictions and bounded queues. The thumbnail threshold remains above sixteen logical pixels at the current scale. Policy changes retire cached, queued and late images. Home cache identity includes policy and its collection receiver is cancelled; Gallery requests/completions carry a policy generation. These workers retain their existing collection scope and path restoration.
+
+Options snapshots on new tabs, modal Options outside App borrows, immediate filesystem scrolling and independent per-location mode/zoom persistence remain in place.

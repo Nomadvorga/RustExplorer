@@ -432,7 +432,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_RBUTTONUP => {
             let p = pt(l);
-            let gesture = with(|a| a.on_files() && a.files_release()) == Some(true);
+            let gesture = with(|a| a.on_files() && a.files_release(p)) == Some(true);
             if gesture {
                 ReleaseCapture();
             }
@@ -473,7 +473,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         .strip_prefix("file:item:")
                         .and_then(|s| s.parse().ok())
                     {
-                        a.files_open(index, false);
+                        let checkbox = a
+                            .tab()
+                            .files
+                            .as_ref()
+                            .is_some_and(|f| f.page.checkbox_hit(index, p));
+                        if checkbox {
+                            a.files_press(p, w.0 & 8 != 0, w.0 & 4 != 0);
+                        } else {
+                            a.files_open(index, false);
+                        }
                     }
                     return;
                 }
@@ -538,7 +547,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let mut p = pt(l);
                 let id = a.hit(p);
                 let pressed = std::mem::take(&mut a.pressed);
-                let file_gesture = msg == WM_LBUTTONUP && a.on_files() && a.files_release();
+                let file_gesture = msg == WM_LBUTTONUP && a.on_files() && a.files_release(p);
                 ReleaseCapture();
                 if file_gesture {
                     return;

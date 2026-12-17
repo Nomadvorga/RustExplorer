@@ -17,7 +17,7 @@ try {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($settingsPath)
     try { $key.SetValue('State', $bytes, [Microsoft.Win32.RegistryValueKind]::Binary) } finally { $key.Dispose() }
     $env:RE_OPTIONS_TEST_ID = $id
-    foreach ($name in 'options-integration', 'native-files', 'file-input', 'instant-scroll', 'zoom-parity') {
+    foreach ($name in 'options-integration', 'options-view', 'native-files', 'file-input', 'instant-scroll', 'zoom-parity') {
         $env:RE_UI_OUT = Join-Path $Out $name
         $script = Join-Path $PSScriptRoot ($name + '-check.ps1')
         & "$PSHOME\pwsh.exe" -NoProfile -File (Join-Path $PSScriptRoot 'ui-isolated.ps1') -Script $script -Log "$env:RE_UI_OUT.log"
