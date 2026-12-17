@@ -230,7 +230,7 @@ impl App {
             let Some(files) = &mut tab.files else {
                 continue;
             };
-            if files.input.active() {
+            if files.input.active() || files.page.model_updates_frozen() {
                 continue;
             }
             let mut update = files.receive();
@@ -283,6 +283,19 @@ impl App {
             }
         }
         PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
+    }
+    /// Bracket DoDragDrop outside the App borrow. Its modal message loop must
+    /// retain both the model and the geometry that supplied the drag paths.
+    pub unsafe fn files_freeze_layout(&mut self, frozen: bool) {
+        for tab in &mut self.tabs {
+            if let Some(files) = &mut tab.files {
+                files.page.set_external_layout_frozen(frozen);
+            }
+        }
+        if !frozen {
+            PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
+            InvalidateRect(Some(self.h), Some(&self.body()), false);
+        }
     }
     pub unsafe fn files_wheel(&mut self, delta: i32, zoom: bool) {
         let Some(files) = &mut self.tabs[self.index].files else {
@@ -532,6 +545,8 @@ impl App {
         let body = self.body();
         self.hits.retain(|(_, id)| !id.starts_with("file:"));
         let files = self.tabs[self.index].files.as_mut().unwrap();
+        files.page.set_layout_frozen(files.input.active());
+        files.page.set_model_loading(files.model.loading);
         let hits = files.page.paint(
             dc,
             body,

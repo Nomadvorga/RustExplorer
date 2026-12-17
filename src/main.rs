@@ -131,6 +131,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             with(|a| {
                 a.hide_tip();
                 a.buffer = paint::Buffer::default();
+                a.files_pause();
             });
             return zero;
         }
@@ -139,7 +140,26 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return zero;
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
-            with(|a| a.theme());
+            with(|a| {
+                if msg == WM_SETTINGCHANGE {
+                    for tab in &mut a.tabs {
+                        if let Some(files) = &mut tab.files {
+                            files.page.invalidate_fonts();
+                        }
+                    }
+                }
+                a.theme();
+            });
+        }
+        WM_FONTCHANGE => {
+            with(|a| {
+                for tab in &mut a.tabs {
+                    if let Some(files) = &mut tab.files {
+                        files.page.invalidate_fonts();
+                    }
+                }
+                a.redraw();
+            });
         }
         WM_ACTIVATE => {
             let active = w.0 & 0xffff != WA_INACTIVE as usize;
@@ -318,9 +338,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
             });
             if let Some((paths, point, right)) = transfer {
+                with(|a| a.files_freeze_layout(true));
                 ReleaseCapture();
                 // DoDragDrop pumps messages and must run after releasing App.
-                if let Err(error) = drag_drop::begin(h, &paths, point, right) {
+                let result = drag_drop::begin(h, &paths, point, right);
+                with(|a| a.files_freeze_layout(false));
+                if let Err(error) = result {
                     diagnostics::trace(format!("Files: drag failed: {error}"));
                     with(|a| a.error(&error.to_string()));
                 }
@@ -516,6 +539,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
                 if a.on_files() {
                     a.tabs[a.index].files.as_mut().unwrap().page.release();
+                    PostMessageW(Some(h), files::model::READY, WPARAM(0), LPARAM(0));
                 }
                 if pressed == "scroll" {
                     a.redraw();
@@ -1542,6 +1566,7 @@ impl App {
                 )
             };
         if !self.tabs.is_empty() {
+            self.files_pause();
             self.tab().view.show(false);
         }
         self.index = self.tabs.len();

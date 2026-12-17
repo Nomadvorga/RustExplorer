@@ -1,7 +1,9 @@
-//! Cached Shell text metrics and an arithmetic viewport; steady painting and
-//! hit testing visit only the visible rows or List columns.
+//! An indexed viewport backed by cancellable asynchronous Shell text metrics.
+//! Paint, wheel and rectangle lookup never measure the directory synchronously.
 use super::{media::Media, model::Entry};
-use std::{collections::BTreeSet, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
+#[path = "geometry.rs"]
+mod geometry;
 use windows::Win32::{
     Foundation::*, Graphics::Gdi::*, System::Time::FileTimeToSystemTime,
     UI::Input::KeyboardAndMouse::*,
@@ -11,6 +13,7 @@ struct Fonts {
     main: HFONT,
     small: HFONT,
     dpi: i32,
+    metric: geometry::Font,
 }
 impl Drop for Fonts {
     fn drop(&mut self) {
@@ -29,6 +32,7 @@ pub struct Page {
     body: RECT,
     content: RECT,
     count: usize,
+    entries_identity: usize,
     scale: f32,
     scroll: f64,
     limit: f64,
@@ -38,10 +42,15 @@ pub struct Page {
     item_width: i32,
     rows_per_column: usize,
     text_width: i32,
-    measured: Option<(usize, usize, i32, i32, i32)>,
-    lines: Vec<u8>,
-    row_offsets: Vec<i64>,
-    rows_measured: Option<(usize, i32, usize)>,
+    snapshot: Option<Arc<geometry::Snapshot>>,
+    metrics: geometry::Metrics,
+    generation: u64,
+    ticket: u64,
+    frozen: bool,
+    external_frozen: bool,
+    destination: Option<usize>,
+    reveal: bool,
+    loading: bool,
     layout_measured: Option<(i32, i32, i32, i32, usize, i32, i32, i32)>,
     visible: Vec<(usize, RECT)>,
     fonts: Option<Fonts>,
@@ -62,6 +71,7 @@ impl Default for Page {
             body: RECT::default(),
             content: RECT::default(),
             count: 0,
+            entries_identity: 0,
             scale: 1.,
             scroll: 0.,
             limit: 0.,
@@ -71,10 +81,15 @@ impl Default for Page {
             item_width: 0,
             rows_per_column: 1,
             text_width: 88,
-            measured: None,
-            lines: Vec::new(),
-            row_offsets: Vec::new(),
-            rows_measured: None,
+            snapshot: None,
+            metrics: geometry::Metrics::default(),
+            generation: 0,
+            ticket: 0,
+            frozen: false,
+            external_frozen: false,
+            destination: None,
+            reveal: false,
+            loading: false,
             layout_measured: None,
             visible: Vec::new(),
             fonts: None,
@@ -89,6 +104,7 @@ impl Default for Page {
 impl Page {
     pub fn set_owner(&mut self, owner: HWND) {
         self.media.owner(owner);
+        self.metrics.owner(owner);
     }
     fn px(&self, n: i32) -> i32 {
         (n as f32 * self.scale).round() as i32
@@ -171,8 +187,7 @@ impl Page {
                 };
                 let rows = self.count.div_ceil(self.columns);
                 let extent = if self.mode == 1 {
-                    self.measure_rows();
-                    self.row_offsets.last().copied().unwrap_or(0) as f64
+                    self.row_top(rows)
                 } else {
                     rows as f64 * self.row as f64
                 };
@@ -187,35 +202,38 @@ impl Page {
         }
         self.scroll = self.scroll.clamp(0., self.limit);
     }
-    fn measure_rows(&mut self) {
-        let signature = (self.columns, self.px(self.size + 21), self.count);
-        if self.rows_measured == Some(signature) {
-            return;
+    fn row_extra(&self) -> [i32; 3] {
+        std::array::from_fn(|i| self.px(self.size + 21 + (i as i32 + 1) * 15) - self.row)
+    }
+    fn lines(&self, index: usize) -> i32 {
+        self.snapshot
+            .as_ref()
+            .map_or(1, |s| s.names.value(index).max(1) as i32)
+    }
+    fn row_at(&self, y: f64) -> usize {
+        if self.mode == 1 {
+            if let Some(snapshot) = &self.snapshot {
+                if snapshot.columns == self.columns {
+                    return snapshot
+                        .rows
+                        .row_at(y.floor() as i64, self.row, self.row_extra());
+                }
+            }
         }
-        self.rows_measured = Some(signature);
-        self.row_offsets.clear();
-        self.row_offsets.push(0);
-        for start in (0..self.count).step_by(self.columns) {
-            let end = (start + self.columns).min(self.count);
-            let lines = self
-                .lines
-                .get(start..end)
-                .and_then(|v| v.iter().max())
-                .copied()
-                .unwrap_or(1);
-            let height = self.px(self.size + 21 + (i32::from(lines) - 1) * 15);
-            self.row_offsets
-                .push(self.row_offsets.last().copied().unwrap_or(0) + i64::from(height));
-        }
+        (y.max(0.) / self.row.max(1) as f64).floor() as usize
     }
     fn row_top(&self, row: usize) -> f64 {
         if self.mode == 1 {
-            self.row_offsets.get(row).copied().unwrap_or(0) as f64
-        } else {
-            row as f64 * self.row as f64
+            if let Some(snapshot) = &self.snapshot {
+                if snapshot.columns == self.columns {
+                    return snapshot.rows.prefix(row, self.row, self.row_extra()) as f64;
+                }
+            }
         }
+        row as f64 * self.row as f64
     }
     pub fn set_mode(&mut self, mode: i32, size: i32) {
+        let viewport_anchor = self.viewport_anchor();
         self.size = size.clamp(16, 256);
         self.mode = if matches!(mode, 1 | 2) {
             if self.size <= 32 {
@@ -226,11 +244,18 @@ impl Page {
         } else {
             mode
         };
-        self.measured = None;
-        self.lines.clear();
-        self.rows_measured = None;
+        // Width/font identity, not each wheel stop, decides whether metrics can
+        // be reused. A new format is scheduled at the next paint.
+        if !self.snapshot_format_matches() {
+            self.metrics.cancel();
+            if !self.layout_frozen() {
+                self.snapshot = None;
+                self.text_width = 88;
+            }
+        }
         self.layout_measured = None;
         self.layout();
+        self.restore_anchor(viewport_anchor);
         if let Some(index) = self.cursor {
             self.ensure_visible(index);
         }
@@ -265,7 +290,7 @@ impl Page {
             + (col as f64 * self.cell as f64 - if self.mode == 3 { self.scroll } else { 0. })
                 .round() as i32;
         let height = self.px(match self.mode {
-            1 => self.size + 20 + (i32::from(self.lines.get(index).copied().unwrap_or(1)) - 1) * 15,
+            1 => self.size + 20 + (self.lines(index) - 1) * 15,
             2 => self.size + 14,
             3 => 32,
             4 => 24,
@@ -308,6 +333,8 @@ impl Page {
     }
     pub fn scroll_to(&mut self, percent: f64) {
         self.scroll = self.limit * percent.clamp(0., 100.) / 100.;
+        self.destination = Some(self.first_index());
+        self.reveal = false;
     }
     pub fn content_point(&self, point: POINT) -> POINT {
         let offset = self.scroll.round() as i32;
@@ -363,9 +390,7 @@ impl Page {
         let row_at = |y: i32| {
             let relative = (y - self.content.top).max(0) as i64;
             if self.mode == 1 {
-                self.row_offsets
-                    .partition_point(|offset| *offset <= relative)
-                    .saturating_sub(1)
+                self.row_at(relative as f64)
             } else {
                 relative as usize / self.row.max(1) as usize
             }
@@ -401,6 +426,7 @@ impl Page {
     }
     pub fn pause(&mut self) {
         self.release();
+        self.metrics.pause();
     }
     pub fn wheel(&mut self, delta: i32) -> bool {
         let next = (self.scroll
@@ -416,6 +442,8 @@ impl Page {
         if index >= self.count {
             return;
         }
+        self.destination = Some(index);
+        self.reveal = true;
         let (top, extent, height) = if self.mode == 3 {
             (
                 (index / self.rows_per_column) as f64 * self.cell as f64,
@@ -612,63 +640,219 @@ impl Page {
         self.dragging = None;
     }
     pub fn invalidate_layout(&mut self) {
-        self.measured = None;
+        let anchor = self.viewport_anchor();
+        self.generation = self.generation.wrapping_add(1);
+        self.metrics.cancel();
+        if !self.layout_frozen() {
+            self.snapshot = None;
+            self.text_width = 88;
+            self.layout_measured = None;
+            self.layout();
+            self.restore_anchor(anchor);
+        }
     }
-    unsafe fn measure(&mut self, dc: HDC, entries: &[Entry]) {
-        let signature = (
-            entries.as_ptr() as usize,
-            entries.len(),
-            self.mode,
-            self.size,
-            self.px(100),
-        );
-        if self.measured == Some(signature) {
+    /// Call before paint with Input::active(). Applying new worker snapshots is
+    /// the only path which corrects provisional geometry; that path is frozen
+    /// throughout item/rectangle/OLE gestures and scrollbar drags.
+    pub fn set_layout_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+    /// OLE pumps window messages after Input::active() becomes false. Bracket
+    /// that modal source drag with this additional freeze, then invalidate.
+    pub fn set_external_layout_frozen(&mut self, frozen: bool) {
+        self.external_frozen = frozen;
+    }
+    /// Input::active covers captured file gestures. Also defer model mutation
+    /// throughout OLE's modal loop and scrollbar capture.
+    pub fn model_updates_frozen(&self) -> bool {
+        self.external_frozen || self.dragging.is_some()
+    }
+    fn layout_frozen(&self) -> bool {
+        self.frozen || self.external_frozen || self.dragging.is_some()
+    }
+    /// Before paint, pass Model::loading. Mutable search/enumeration streams use
+    /// bounded owned visible-name packets rather than forcing Arc::make_mut to
+    /// clone an entire growing model on its next append.
+    pub fn set_model_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+    /// (measured names, total names, final geometry, measurement failure).
+    pub fn geometry_status(&self) -> (usize, usize, bool, bool) {
+        if !matches!(self.mode, 1 | 3) {
+            return (self.count, self.count, true, false);
+        }
+        self.snapshot
+            .as_ref()
+            .map_or((0, self.count, false, false), |s| {
+                let current = s.ticket == self.ticket
+                    && s.names.len == self.count
+                    && self.snapshot_format_matches();
+                (
+                    s.names.known(),
+                    self.count,
+                    current && s.complete && (self.mode == 3 || s.columns == self.columns),
+                    current && s.failed,
+                )
+            })
+    }
+    /// Font/settings broadcasts can invalidate the exact same font used for
+    /// painting and measuring; DPI changes are detected by paint automatically.
+    pub fn invalidate_fonts(&mut self) {
+        self.fonts = None;
+        self.invalidate_layout();
+    }
+    fn format(&self) -> Option<geometry::Format> {
+        if !matches!(self.mode, 1 | 3) {
+            return None;
+        }
+        Some(geometry::Format {
+            font: self.fonts.as_ref()?.metric.clone(),
+            dpi: self.px(96),
+            scale: self.scale.to_bits(),
+            width: if self.mode == 1 {
+                self.px(crate::folder_view::icon_item_width(self.size) - 14)
+                    .max(1)
+            } else {
+                0
+            },
+        })
+    }
+    fn snapshot_format_matches(&self) -> bool {
+        self.format()
+            .as_ref()
+            .is_some_and(|f| self.metrics.matches(f))
+    }
+    fn first_index(&self) -> usize {
+        if self.mode == 3 {
+            (self.scroll / self.cell.max(1) as f64).floor() as usize * self.rows_per_column
+        } else {
+            self.row_at(self.scroll) * self.columns
+        }
+    }
+    fn viewport_anchor(&self) -> Option<(usize, f64)> {
+        let index = self.first_index().min(self.count.checked_sub(1)?);
+        let position = if self.mode == 3 {
+            (index / self.rows_per_column) as f64 * self.cell as f64
+        } else {
+            self.row_top(index / self.columns)
+        };
+        Some((index, position - self.scroll))
+    }
+    fn restore_anchor(&mut self, anchor: Option<(usize, f64)>) {
+        if let Some((index, offset)) = anchor {
+            let position = if self.mode == 3 {
+                (index / self.rows_per_column) as f64 * self.cell as f64
+            } else {
+                self.row_top(index / self.columns)
+            };
+            self.scroll = (position - offset).clamp(0., self.limit);
+        }
+    }
+    fn measure(&mut self, entries: &Arc<Vec<Entry>>) {
+        let Some(format) = self.format() else {
+            self.metrics.pause();
+            return;
+        };
+        let first = self.first_index().min(self.count);
+        let visible = if self.mode == 3 {
+            ((self.content.right - self.content.left).max(1) / self.cell.max(1) + 2) as usize
+                * self.rows_per_column
+        } else {
+            ((self.content.bottom - self.content.top).max(1) / self.row.max(1) + 2) as usize
+                * self.columns
+        };
+        let per_line = if self.mode == 3 {
+            self.rows_per_column
+        } else {
+            self.columns
+        };
+        let mut priority =
+            vec![first.saturating_sub(per_line)..first.saturating_add(visible + per_line)];
+        if let Some(index) = self.destination {
+            let start = index / per_line * per_line;
+            priority.insert(0, start..start.saturating_add(per_line));
+        }
+        let (ticket, changed) = if self.loading {
+            self.metrics
+                .request_streaming(entries, self.generation, format, self.columns, priority)
+        } else {
+            self.metrics
+                .request(entries, self.generation, format, self.columns, priority)
+        };
+        self.ticket = ticket;
+        if self.layout_frozen() {
             return;
         }
-        self.measured = Some(signature);
-        self.lines.clear();
-        self.rows_measured = None;
-        self.layout_measured = None;
-        self.text_width = 0;
-        if self.mode == 1 {
-            let width = self
-                .px(crate::folder_view::icon_item_width(self.size) - 14)
-                .max(1);
-            self.lines.reserve(entries.len());
-            for entry in entries {
-                let mut rect = RECT {
-                    right: width,
-                    ..Default::default()
-                };
-                DrawTextW(
-                    dc,
-                    &mut entry.name.encode_utf16().collect::<Vec<_>>(),
-                    &mut rect,
-                    DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
-                );
-                let lines = ((rect.bottom + self.px(15) - 1) / self.px(15).max(1)).clamp(1, 4);
-                self.lines.push(lines as u8);
+        let anchor = self.viewport_anchor();
+        if changed || self.snapshot.as_ref().is_some_and(|s| s.ticket != ticket) {
+            self.snapshot = None;
+            self.text_width = 88;
+            self.layout_measured = None;
+        }
+        if let Some(snapshot) = self.metrics.take(ticket) {
+            self.text_width = if self.mode == 3 {
+                snapshot.names.max().max(4) as i32
+            } else {
+                88
+            };
+            self.snapshot = Some(snapshot);
+            self.layout_measured = None;
+        }
+        if self.layout_measured.is_none() {
+            self.layout();
+            self.restore_anchor(anchor);
+        }
+        if let Some(index) = self.destination {
+            let start = index / per_line * per_line;
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.names.resolved(start..(start + per_line).min(self.count)))
+            {
+                if self.reveal {
+                    self.ensure_visible(index);
+                }
+                self.destination = None;
+                self.reveal = false;
             }
-        } else if self.mode == 3 {
-            for entry in entries {
-                let mut rect = RECT::default();
-                DrawTextW(
-                    dc,
-                    &mut entry.name.encode_utf16().collect::<Vec<_>>(),
-                    &mut rect,
-                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                self.text_width = self
-                    .text_width
-                    .max((rect.right as f32 / self.scale).ceil() as i32 + 4);
-            }
+        }
+        if self.mode == 1
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.columns != self.columns)
+        {
+            // A newly discovered scrollbar may change the column grouping.
+            // Schedule that grouping now, even if this was the final batch.
+            let format = self.format().unwrap();
+            self.ticket = if self.loading {
+                self.metrics
+                    .request_streaming(
+                        entries,
+                        self.generation,
+                        format,
+                        self.columns,
+                        vec![first..first.saturating_add(visible)],
+                    )
+                    .0
+            } else {
+                self.metrics
+                    .request(
+                        entries,
+                        self.generation,
+                        format,
+                        self.columns,
+                        vec![first..first.saturating_add(visible)],
+                    )
+                    .0
+            };
         }
     }
     pub unsafe fn paint(
         &mut self,
         dc: HDC,
         body: RECT,
-        entries: &[Entry],
+        entries: &Arc<Vec<Entry>>,
         scale: f32,
         dark: bool,
         _accent: u32,
@@ -677,8 +861,12 @@ impl Page {
     ) -> Vec<(RECT, String)> {
         self.body = body;
         self.scale = scale;
-        self.count = entries.len();
-        self.selected.retain(|i| *i < entries.len());
+        let identity = Arc::as_ptr(entries) as usize;
+        if self.count != entries.len() || self.entries_identity != identity {
+            self.entries_identity = identity;
+            self.count = entries.len();
+            self.selected.retain(|i| *i < self.count);
+        }
         let bg = if dark { 0x191919 } else { 0xffffff };
         let fg = if dark { 0xe8e8e8 } else { 0x191919 };
         let muted = if dark { 0xb6b6b6 } else { 0x666666 };
@@ -703,12 +891,13 @@ impl Page {
                 main: font,
                 small: crate::paint::font(self.px(11), false, false),
                 dpi,
+                metric: geometry::Font::from_handle(font),
             });
         }
         let old_font = SelectObject(dc, self.fonts.as_ref().unwrap().main.into());
         SetBkMode(dc, TRANSPARENT);
-        self.measure(dc, entries);
         self.layout();
+        self.measure(entries);
         let mut hits = vec![(body, "file:background".into())];
         let width = self.content.right - self.content.left;
         let name_width = (width * 54 / 100).max(self.px(180)).min(width);
@@ -769,9 +958,7 @@ impl Page {
             self.content.bottom - self.content.top
         };
         let first_row = if self.mode == 1 {
-            self.row_offsets
-                .partition_point(|y| *y as f64 <= self.scroll)
-                .saturating_sub(1)
+            self.row_at(self.scroll)
         } else {
             (self.scroll / pitch as f64).floor() as usize
         };
@@ -1102,6 +1289,32 @@ fn date(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn install_lines(page: &mut Page, lines: &[u8]) {
+        let mut names = geometry::Index::default();
+        names.len = lines.len();
+        for (index, &value) in lines.iter().enumerate() {
+            names.set(index, u32::from(value));
+        }
+        let mut rows = geometry::Index::default();
+        rows.len = lines.len().div_ceil(page.columns);
+        for row in 0..rows.len {
+            rows.set(
+                row,
+                names
+                    .range_max(row * page.columns..((row + 1) * page.columns).min(lines.len()))
+                    .max(1),
+            );
+        }
+        page.snapshot = Some(Arc::new(geometry::Snapshot {
+            ticket: 0,
+            names,
+            rows,
+            columns: page.columns,
+            complete: true,
+            failed: false,
+        }));
+        page.layout_measured = None;
+    }
     #[test]
     fn explorer_selection_bounds_are_independent_of_the_grid_pitch() {
         let mut page = Page::default();
@@ -1116,12 +1329,11 @@ mod tests {
             [(48, 74, 68, 80), (96, 105, 116, 109), (256, 271, 276, 290)]
         {
             page.set_mode(1, size);
-            page.lines = vec![1; page.count];
+            let mut lines = vec![1; page.count];
             if size == 48 {
-                page.lines[3..].fill(2);
+                lines[3..].fill(2);
             }
-            page.rows_measured = None;
-            page.layout_measured = None;
+            install_lines(&mut page, &lines);
             page.layout();
             let first = page.item_rect(0).unwrap();
             let second = page.item_rect(1).unwrap();
@@ -1156,10 +1368,9 @@ mod tests {
         };
         page.count = 51;
         page.set_mode(1, 256);
-        page.lines = vec![2; 51];
-        page.lines[..3].fill(1);
-        page.rows_measured = None;
-        page.layout_measured = None;
+        let mut lines = vec![2; 51];
+        lines[..3].fill(1);
+        install_lines(&mut page, &lines);
         page.layout();
         assert_eq!(page.item_rect(0).unwrap().bottom, 418);
         assert_eq!(page.item_rect(3).unwrap().top, 419);
@@ -1171,38 +1382,63 @@ mod tests {
         assert!(page.item_rect(50).unwrap().bottom <= page.content.bottom);
     }
     #[test]
-    fn shell_label_measurement_wraps_unspaced_filenames_and_is_cached() {
+    fn shell_label_worker_wraps_unspaced_filenames_and_reuses_effective_width() {
         unsafe {
             let dc = CreateCompatibleDC(None);
             let font = crate::paint::font(12, false, false);
             let old = SelectObject(dc, font.into());
-            let entries: Vec<_> = ["A00", "A01", "B00.png", "Document00.txt"]
-                .into_iter()
-                .map(|name| Entry {
-                    path: name.into(),
-                    name: name.into(),
-                    is_dir: false,
-                    attributes: 0,
-                    size: 0,
-                    modified: 0,
-                })
-                .collect();
+            let entries: Arc<Vec<_>> = Arc::new(
+                ["A00", "A01", "B00.png", "Document00.txt"]
+                    .into_iter()
+                    .map(|name| Entry {
+                        path: name.into(),
+                        name: name.into(),
+                        is_dir: false,
+                        attributes: 0,
+                        size: 0,
+                        modified: 0,
+                    })
+                    .collect(),
+            );
             let mut page = Page::default();
             page.count = entries.len();
+            page.fonts = Some(Fonts {
+                main: font,
+                small: crate::paint::font(11, false, false),
+                dpi: 100,
+                metric: geometry::Font::from_handle(font),
+            });
             page.set_mode(1, 48);
-            page.measure(dc, &entries);
-            assert_eq!(page.lines, [1, 1, 1, 2]);
-            let allocation = page.lines.as_ptr();
-            page.measure(dc, &entries);
-            assert_eq!(page.lines.as_ptr(), allocation);
+            let settle = |page: &mut Page| {
+                let start = Instant::now();
+                loop {
+                    page.measure(&entries);
+                    if page.geometry_status().2 {
+                        break;
+                    }
+                    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            };
+            settle(&mut page);
+            assert_eq!(
+                (0..4).map(|i| page.lines(i)).collect::<Vec<_>>(),
+                [1, 1, 1, 2]
+            );
+            let ticket = page.ticket;
+            page.set_mode(1, 50);
+            settle(&mut page);
+            assert_eq!(page.ticket, ticket);
             page.set_mode(1, 96);
-            page.measure(dc, &entries);
-            assert_eq!(page.lines, [1, 1, 1, 1]);
+            settle(&mut page);
+            assert_eq!(
+                (0..4).map(|i| page.lines(i)).collect::<Vec<_>>(),
+                [1, 1, 1, 1]
+            );
             page.set_mode(3, 16);
-            page.measure(dc, &entries);
+            settle(&mut page);
             assert_eq!(page.text_width, 88);
             SelectObject(dc, old);
-            DeleteObject(font.into());
             DeleteDC(dc);
         }
     }
@@ -1347,10 +1583,9 @@ mod tests {
         };
         page.count = 100;
         page.set_mode(1, 96);
-        page.lines = vec![1; 100];
-        page.lines[3] = 4;
-        page.rows_measured = None;
-        page.layout_measured = None;
+        let mut lines = vec![1; 100];
+        lines[3] = 4;
+        install_lines(&mut page, &lines);
         page.layout();
         assert_eq!(page.columns, 3);
         let tall = page.item_rect(3).unwrap();
