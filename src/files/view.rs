@@ -6,11 +6,6 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::*,
 };
 
-struct Motion {
-    from: f64,
-    to: f64,
-    start: Instant,
-}
 struct Fonts {
     main: HFONT,
     small: HFONT,
@@ -36,7 +31,6 @@ pub struct Page {
     scale: f32,
     scroll: f64,
     limit: f64,
-    motion: Option<Motion>,
     row: i32,
     columns: usize,
     cell: i32,
@@ -62,7 +56,6 @@ impl Default for Page {
             scale: 1.,
             scroll: 0.,
             limit: 0.,
-            motion: None,
             row: 24,
             columns: 1,
             cell: 0,
@@ -115,14 +108,10 @@ impl Page {
             - (self.content.bottom - self.content.top).max(1) as f64)
             .max(0.);
         self.scroll = self.scroll.clamp(0., self.limit);
-        if let Some(motion) = &mut self.motion {
-            motion.to = motion.to.clamp(0., self.limit);
-        }
     }
     pub fn set_mode(&mut self, mode: i32, size: i32) {
         self.mode = mode;
         self.size = size.clamp(16, 256);
-        self.motion = None;
         self.layout();
         if let Some(index) = self.cursor {
             self.ensure_visible(index);
@@ -166,44 +155,19 @@ impl Page {
         )
     }
     pub fn scroll_to(&mut self, percent: f64) {
-        self.motion = None;
         self.scroll = self.limit * percent.clamp(0., 100.) / 100.;
     }
     pub fn pause(&mut self) {
-        if let Some(motion) = self.motion.take() {
-            self.scroll = motion.to.clamp(0., self.limit);
-        }
         self.release();
     }
-    pub fn wheel(&mut self, delta: i32, animate: bool) -> bool {
-        let target = self.motion.as_ref().map_or(self.scroll, |m| m.to);
-        let next = (target
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        let next = (self.scroll
             - delta as f64 / 120. * self.row as f64 * if self.mode == 4 { 3. } else { 1.5 })
         .clamp(0., self.limit);
         if (next - self.scroll).abs() < 0.01 {
             return false;
         }
-        if animate {
-            self.motion = Some(Motion {
-                from: self.scroll,
-                to: next,
-                start: Instant::now(),
-            });
-        } else {
-            self.scroll = next;
-            self.motion = None;
-        }
-        true
-    }
-    pub fn frame(&mut self) -> bool {
-        let Some(motion) = &self.motion else {
-            return false;
-        };
-        let t = (motion.start.elapsed().as_secs_f64() / 0.12).min(1.);
-        self.scroll = motion.from + (motion.to - motion.from) * (1. - (1. - t).powi(3));
-        if t >= 1. {
-            self.motion = None;
-        }
+        self.scroll = next;
         true
     }
     pub fn ensure_visible(&mut self, index: usize) {
@@ -218,7 +182,6 @@ impl Page {
             self.scroll = top + self.row as f64 - height;
         }
         self.scroll = self.scroll.clamp(0., self.limit);
-        self.motion = None;
     }
     pub fn click(&mut self, index: Option<usize>, ctrl: bool, shift: bool, count: usize) {
         let Some(index) = index.filter(|i| *i < count) else {
@@ -339,7 +302,6 @@ impl Page {
                 * ((p.y - self.content.top) as f64
                     / (self.content.bottom - self.content.top).max(1) as f64);
         }
-        self.motion = None;
         self.dragging = Some((p.y, self.scroll));
         true
     }
@@ -762,7 +724,7 @@ mod tests {
         page.layout();
         assert!(page.limit > 20_000_000.);
         for _ in 0..120 {
-            page.wheel(-120, false);
+            page.wheel(-120);
         }
         assert_eq!(page.scroll, 8640.);
         page.scroll_to(100.);

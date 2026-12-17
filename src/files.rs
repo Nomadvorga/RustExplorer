@@ -36,7 +36,6 @@ pub struct State {
     started: std::time::Instant,
     first_batch: bool,
     complete: bool,
-    frame_armed: bool,
 }
 
 pub fn supports(path: &str) -> bool {
@@ -87,7 +86,6 @@ impl State {
             started: std::time::Instant::now(),
             first_batch: true,
             complete: false,
-            frame_armed: false,
         }
     }
     pub fn paths(&self) -> Vec<PathBuf> {
@@ -229,34 +227,14 @@ impl App {
             files.model.refresh();
         }
     }
-    pub unsafe fn files_frame(&mut self) {
-        let moving = self
-            .tabs
-            .get_mut(self.index)
-            .and_then(|t| t.files.as_mut())
-            .is_some_and(|f| f.page.frame());
-        if moving {
-            InvalidateRect(Some(self.h), Some(&self.body()), false);
-        } else {
-            KillTimer(Some(self.h), 11);
-            for tab in &mut self.tabs {
-                if let Some(files) = &mut tab.files {
-                    files.frame_armed = false;
-                }
-            }
-        }
-    }
     pub unsafe fn files_pause(&mut self) {
-        KillTimer(Some(self.h), 11);
         for tab in &mut self.tabs {
             if let Some(files) = &mut tab.files {
-                files.frame_armed = false;
                 files.page.pause();
             }
         }
     }
     pub unsafe fn files_wheel(&mut self, delta: i32, zoom: bool) {
-        let animate = animations_enabled();
         let Some(files) = &mut self.tabs[self.index].files else {
             return;
         };
@@ -264,11 +242,7 @@ impl App {
             files.page.zoom(delta);
             files.save();
         } else {
-            let changed = files.page.wheel(delta, animate);
-            if changed && animate && !files.frame_armed {
-                files.frame_armed = SetTimer(Some(self.h), 11, 16, None) != 0;
-            }
-            if animate && files.frame_armed {
+            if !files.page.wheel(delta) {
                 return;
             }
         }

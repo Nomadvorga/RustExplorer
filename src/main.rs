@@ -198,8 +198,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             with(|a| {
                 if w.0 == 3 {
                     a.files_pump();
-                } else if w.0 == 11 {
-                    a.files_frame();
                 } else if w.0 == 9 {
                     a.gallery_frame();
                 } else if w.0 == 8 {

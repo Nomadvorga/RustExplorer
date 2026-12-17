@@ -45,13 +45,21 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     let res = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("app.res");
-    let version = env!("CARGO_PKG_VERSION");
+    // Cargo stores a fourth Windows revision as numeric build metadata.
+    // For example, 0.1.4+1 is published and displayed as 0.1.4.1.
+    let package_version = env!("CARGO_PKG_VERSION");
+    let (base, revision) = package_version
+        .split_once('+')
+        .unwrap_or((package_version, "0"));
+    let revision: u16 = revision.parse().expect("Windows revision must be a number");
+    let version = if revision == 0 {
+        base.to_owned()
+    } else {
+        format!("{base}.{revision}")
+    };
+    let numeric_version = format!("{},{revision}", base.replace('.', ","));
     let status = Command::new(resource_compiler())
-        .args([
-            "/nologo",
-            "/d",
-            &format!("VERSION_NUM={},0", version.replace('.', ",")),
-        ])
+        .args(["/nologo", "/d", &format!("VERSION_NUM={numeric_version}")])
         .args(["/d", &format!("VERSION_STR=\"{version}\""), "/fo"])
         .arg(&res)
         .arg("app.rc")

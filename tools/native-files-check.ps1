@@ -156,7 +156,7 @@ try {
   Assert-Ui (Wait-Ui {[UiNative]::Title($h) -like ((Split-Path $fixture -Leaf)+'*')}) 'tab-switch-restores-own-filesystem-model'
   [UiNative]::Wheel($h,700,400,-120);Key-Ui 9 @(17);Key-Ui 9 @(17)
   for($i=0;$i -lt 10;$i++){[UiNative]::Wheel($h,700,400,-120);Pause-Ui 16};Pause-Ui 350
-  Assert-Ui ((Scroll-Ui).Current.VerticalScrollPercent -gt 0) 'scroll-animation-survives-tab-switch'
+  Assert-Ui ((Scroll-Ui).Current.VerticalScrollPercent -gt 0) 'wheel-scroll-survives-tab-switch'
   Key-Ui 87 @(17)
   Assert-Ui (Wait-Ui {(No-Shell-Ui) -and (Item-Ui 'needle-β.txt')}) 'closing-native-tab-restores-another-native-tab'
 }finally{
