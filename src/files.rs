@@ -30,6 +30,42 @@ pub unsafe fn dispatch(owner: HWND) {
     }
 }
 
+/// Resolve drop targets without creating a view or changing navigation.
+pub unsafe fn drop_folder(owner: HWND, mut point: POINT) -> Option<PathBuf> {
+    ScreenToClient(owner, &mut point);
+    with(|a| {
+        if a.h != owner {
+            return None;
+        }
+        if a.side_visible && inside(a.side_rect(), point) {
+            return a.side.folder_at(point).map(PathBuf::from);
+        }
+        if !a.on_files() || !inside(a.body(), point) {
+            return None;
+        }
+        let files = a.tab().files.as_ref()?;
+        let hit = a.hit(point);
+        if hit.starts_with("file:sort:") {
+            return None;
+        }
+        if let Some(index) = hit
+            .strip_prefix("file:item:")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            let entry = files.model.entries.get(index)?;
+            if entry.is_dir {
+                return Some(entry.path.clone());
+            }
+        }
+        // Search backgrounds have no physical destination. Folder results do.
+        a.tab()
+            .results
+            .is_none()
+            .then(|| files.model.root().to_path_buf())
+    })
+    .flatten()
+}
+
 pub struct State {
     pub model: model::Model,
     pub page: view::Page,
@@ -300,12 +336,12 @@ impl App {
         InvalidateRect(Some(self.h), Some(&self.body()), false);
         true
     }
-    pub unsafe fn files_move(&mut self, point: POINT) -> bool {
+    pub unsafe fn files_move(&mut self, point: POINT) -> Option<Vec<PathBuf>> {
         let Some(files) = self.tabs[self.index].files.as_mut() else {
-            return false;
+            return None;
         };
         if !files.input.active() {
-            return false;
+            return None;
         }
         self.mouse = point;
         match files.input.move_to(
@@ -318,17 +354,18 @@ impl App {
             files.model.entries.len(),
         ) {
             input::Movement::Transfer => {
+                let paths = files.paths();
                 self.pressed.clear();
                 KillTimer(Some(self.h), 12);
                 PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
-                true
+                Some(paths)
             }
             input::Movement::Changed => {
                 self.tick();
                 InvalidateRect(Some(self.h), Some(&self.body()), false);
-                true
+                Some(Vec::new())
             }
-            input::Movement::Idle => true,
+            input::Movement::Idle => Some(Vec::new()),
         }
     }
     pub unsafe fn files_auto_scroll(&mut self) {

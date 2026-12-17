@@ -240,14 +240,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             return zero;
         }
         WM_MOUSEMOVE => {
+            let mut transfer = None;
             with(|a| {
                 let p = pt(l);
                 if a.on_files() && a.tabs[a.index].files.as_mut().unwrap().page.drag(p) {
                     InvalidateRect(Some(h), Some(&a.body()), false);
                     return;
                 }
-                if a.on_files() && a.files_move(p) {
-                    return;
+                if a.on_files() {
+                    if let Some(paths) = a.files_move(p) {
+                        if !paths.is_empty() {
+                            transfer = Some((paths, p));
+                        }
+                        return;
+                    }
                 }
                 if a.on_gallery() && a.tabs[a.index].gallery.drag(p) {
                     InvalidateRect(Some(h), Some(&a.body()), false);
@@ -311,6 +317,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     a.redraw_hover(previous_mouse);
                 }
             });
+            if let Some((paths, point)) = transfer {
+                ReleaseCapture();
+                // DoDragDrop pumps messages and must run after releasing App.
+                if let Err(error) = drag_drop::begin(h, &paths, point) {
+                    diagnostics::trace(format!("Files: drag failed: {error}"));
+                    with(|a| a.error(&error.to_string()));
+                }
+            }
             return zero;
         }
         0x02a3 => {
@@ -758,6 +772,7 @@ unsafe fn launch() -> Result<()> {
     SetTimer(Some(h), 4, 20, None);
     let _filters = filters::observe(h);
     let _selection_events = observe::start(h);
+    let _file_drop = drag_drop::Registration::new(h, files::drop_folder)?;
     ShowWindow(h, SW_SHOW);
     // Shell can activate the host before App is installed. Synchronize the
     // initial title state after showing it as well as on later WM_ACTIVATE.
@@ -960,6 +975,7 @@ mod browser;
 mod commands;
 mod context;
 mod diagnostics;
+mod drag_drop;
 mod files;
 mod filters;
 mod find;

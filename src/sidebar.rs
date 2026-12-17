@@ -434,6 +434,17 @@ impl Sidebar {
             .find(|(_, r, _)| inside(*r, p))
             .map(|(index, _, arrow)| (*index, inside(*arrow, p)))
     }
+    pub fn folder_at(&self, point: POINT) -> Option<&str> {
+        if self.on_bar(point) {
+            return None;
+        }
+        let (index, _, _) = self
+            .hits
+            .iter()
+            .find(|(_, bounds, _)| inside(*bounds, point))?;
+        let path = self.rows.get(*index)?.path.as_str();
+        crate::files::supports(path).then_some(path)
+    }
     // A divider belongs to the following item. That item starts at the
     // divider's slot and occupies two slots in the native tree's range.
     fn first_slot(&self, target: i32) -> i32 {
