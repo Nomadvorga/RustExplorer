@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 use std::path::Path;
 use windows::Win32::System::{Com::*, Time::SystemTimeToTzSpecificLocalTime, Variant::*};
 
@@ -11,6 +12,28 @@ pub struct Entry {
     pub pinned: bool,
     pub shared: bool,
     pub image: Option<preview::Bitmap>,
+    image_key: Option<ImageKey>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImageKey {
+    path: String,
+    modified: std::time::SystemTime,
+    size: u64,
+    folder: bool,
+    scale: u32,
+}
+
+impl Entry {
+    fn same_content(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.path == other.path
+            && self.location == other.location
+            && self.date == other.date
+            && self.folder == other.folder
+            && self.pinned == other.pinned
+            && self.shared == other.shared
+    }
 }
 
 // The STA transfers exclusive ownership of unselected GDI bitmaps. No Shell
@@ -119,8 +142,20 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
             if path.is_empty() {
                 continue;
             }
-            let folder =
-                item.IsFolder().unwrap_or_default().as_bool() && !Path::new(&path).is_file();
+            // This worker-only metadata probe also replaces Path::is_file's
+            // probe. Missing/unreadable stamps deliberately disable reuse.
+            let metadata = std::fs::metadata(&path).ok();
+            let folder = item.IsFolder().unwrap_or_default().as_bool()
+                && !metadata.as_ref().is_some_and(|metadata| metadata.is_file());
+            let image_key = metadata.and_then(|metadata| {
+                Some(ImageKey {
+                    path: path.to_ascii_lowercase(),
+                    modified: metadata.modified().ok()?,
+                    size: metadata.len(),
+                    folder,
+                    scale: scale.to_bits(),
+                })
+            });
             let pinned = item
                 .ExtendedProperty(&BSTR::from("System.Home.IsPinned"))
                 .is_ok_and(|mut v| {
@@ -128,22 +163,6 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
                     let _ = VariantClear(&mut v);
                     result
                 });
-            let size = (if folder { 48. } else { 32. } * scale).round() as i32;
-            let image = location::item(&path)
-                .and_then(|i| i.cast::<IShellItemImageFactory>().ok())
-                .and_then(|factory| {
-                    factory
-                        .GetImage(
-                            SIZE { cx: size, cy: size },
-                            if folder {
-                                SIIGBF_ICONONLY
-                            } else {
-                                SIIGBF_RESIZETOFIT
-                            },
-                        )
-                        .ok()
-                })
-                .map(preview::Bitmap);
             entries.push(Entry {
                 name: name.to_string(),
                 location: folder_label(&path, folder, &roots),
@@ -151,7 +170,8 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
                 folder,
                 pinned,
                 shared,
-                image,
+                image: None,
+                image_key,
                 date: if folder {
                     String::new()
                 } else {
@@ -173,12 +193,21 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+enum Update {
+    Snapshot(Result<Vec<Entry>>),
+    Images(Vec<(usize, preview::Bitmap)>),
+    Finished,
+}
+
+// As with Entry, ownership of each unselected bitmap moves to the UI thread.
+unsafe impl Send for Update {}
+
 #[derive(Default)]
 pub struct Library {
     pub entries: Vec<Entry>,
     pub loaded: bool,
     pub art: std::collections::HashMap<(usize, bool, i32), Option<preview::Bitmap>>,
-    pending: Option<std::sync::mpsc::Receiver<Result<Vec<Entry>>>>,
+    pending: Option<std::sync::mpsc::Receiver<Update>>,
     refresh: Option<(HWND, f32)>,
 }
 
@@ -191,36 +220,181 @@ impl Library {
             self.refresh = Some((h, scale));
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        // At most two batches can wait for the UI. One STA performs enumeration
+        // and image extraction, including when refreshes arrive during a load.
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
         self.pending = Some(rx);
+        // Transfer only keys for images the UI actually owns. Counts preserve
+        // duplicate paths across Shell groups without duplicating HBITMAPs.
+        let mut known_images = HashMap::<ImageKey, usize>::new();
+        for entry in &self.entries {
+            if let Some(key) = entry.image_key.as_ref().filter(|_| entry.image.is_some()) {
+                *known_images.entry(key.clone()).or_default() += 1;
+            }
+        }
         let owner = h.0 as usize;
         std::thread::spawn(move || unsafe {
-            let data = OleInitialize(None).and_then(|_| {
-                let result = load(scale);
-                OleUninitialize();
-                result
-            });
-            if tx.send(data).is_ok() {
+            let publish = |update| {
+                if tx.send(update).is_err() {
+                    return false;
+                }
                 let _ = PostMessageW(Some(HWND(owner as _)), READY, WPARAM(0), LPARAM(0));
+                true
+            };
+            if let Err(error) = OleInitialize(None) {
+                publish(Update::Snapshot(Err(error)));
+                publish(Update::Finished);
+                return;
             }
+            (|| {
+                let entries = match load(scale) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        publish(Update::Snapshot(Err(error)));
+                        return;
+                    }
+                };
+                // Keep only image requests on the worker; publish the complete,
+                // sorted Shell metadata before any potentially slow GetImage.
+                let requests: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        if let Some(count) = entry
+                            .image_key
+                            .as_ref()
+                            .and_then(|key| known_images.get_mut(key))
+                            .filter(|count| **count > 0)
+                        {
+                            *count -= 1;
+                            return None;
+                        }
+                        Some((index, entry.path.clone(), entry.folder))
+                    })
+                    .collect();
+                if !publish(Update::Snapshot(Ok(entries))) {
+                    return;
+                }
+                let mut images = Vec::with_capacity(8);
+                let mut first_image = true;
+                let mut last_publish = std::time::Instant::now();
+                for (index, path, folder) in requests {
+                    let size = (if folder { 48. } else { 32. } * scale).round() as i32;
+                    let image = location::item(&path)
+                        .and_then(|item| item.cast::<IShellItemImageFactory>().ok())
+                        .and_then(|factory| {
+                            factory
+                                .GetImage(
+                                    SIZE { cx: size, cy: size },
+                                    if folder {
+                                        SIIGBF_ICONONLY
+                                    } else {
+                                        SIIGBF_RESIZETOFIT
+                                    },
+                                )
+                                .ok()
+                        })
+                        .map(preview::Bitmap);
+                    if let Some(image) = image {
+                        images.push((index, image));
+                    }
+                    // Publish the first image promptly, then amortize wakeups.
+                    if !images.is_empty()
+                        && (first_image
+                            || images.len() == 8
+                            || last_publish.elapsed() >= std::time::Duration::from_millis(40))
+                    {
+                        if !publish(Update::Images(std::mem::replace(
+                            &mut images,
+                            Vec::with_capacity(8),
+                        ))) {
+                            return;
+                        }
+                        first_image = false;
+                        last_publish = std::time::Instant::now();
+                    }
+                }
+                if !images.is_empty() {
+                    publish(Update::Images(images));
+                }
+            })();
+            OleUninitialize();
+            publish(Update::Finished);
         });
     }
-    pub fn receive(&mut self) {
+    /// Whether published metadata, image availability, or loaded state changed.
+    /// Callers can avoid repainting unchanged periodic Shell snapshots.
+    pub fn receive(&mut self) -> bool {
         let Some(rx) = self.pending.as_ref() else {
-            return;
+            return false;
         };
-        let result = match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            result => result,
-        };
-        self.pending = None;
-        if let Ok(Ok(data)) = result {
-            self.entries = data;
-            self.loaded = true;
+        let mut changed = false;
+        let mut finished = false;
+        // Bound the work per window message even if extraction keeps pace with
+        // the consumer. Every published update posts its own READY message.
+        for _ in 0..4 {
+            match rx.try_recv() {
+                Ok(Update::Snapshot(Ok(mut data))) => {
+                    changed |= !self.loaded
+                        || self.entries.len() != data.len()
+                        || self
+                            .entries
+                            .iter()
+                            .zip(&data)
+                            .any(|(old, new)| !old.same_content(new));
+                    let image_presence: Vec<_> = self
+                        .entries
+                        .iter()
+                        .map(|entry| entry.image.is_some())
+                        .collect();
+                    let mut images = HashMap::<ImageKey, Vec<preview::Bitmap>>::new();
+                    for entry in &mut self.entries {
+                        if let Some(key) = entry.image_key.as_ref() {
+                            if let Some(image) = entry.image.take() {
+                                images.entry(key.clone()).or_default().push(image);
+                            }
+                        }
+                    }
+                    for entry in &mut data {
+                        entry.image = entry
+                            .image_key
+                            .as_ref()
+                            .and_then(|key| images.get_mut(key))
+                            .and_then(Vec::pop);
+                    }
+                    // Compare availability after moving ownership; no bitmap is
+                    // cloned, and invalidated/removed images are dropped here.
+                    changed |= image_presence
+                        .iter()
+                        .zip(&data)
+                        .any(|(present, entry)| *present != entry.image.is_some());
+                    self.entries = data;
+                    self.loaded = true;
+                }
+                Ok(Update::Images(images)) => {
+                    for (index, image) in images {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.image = Some(image);
+                            changed = true;
+                        }
+                    }
+                }
+                Ok(Update::Snapshot(Err(_))) => {}
+                Ok(Update::Finished) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
         }
+        if !finished {
+            return changed;
+        }
+        self.pending = None;
         if let Some((h, scale)) = self.refresh.take() {
             self.request(h, scale);
         }
+        changed
     }
 }
 

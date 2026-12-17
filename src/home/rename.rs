@@ -96,6 +96,38 @@ impl Drop for Replay {
 /// Scroll the selected row into view, then copy its name geometry. No App borrow
 /// survives this function: creation, message dispatch and Shell UI can reenter.
 unsafe fn placement(owner: HWND, path: &str) -> Result<Placement> {
+    if let Some(Some(place)) = with(|a| {
+        if a.h != owner || !a.on_files() {
+            return None;
+        }
+        let (rect, display, folder) = a.files_rename_target(path)?;
+        Some(Placement {
+            rect,
+            display,
+            folder,
+            font_size: a.px(12),
+            dark: a.dark,
+        })
+    }) {
+        let _ = UpdateWindow(owner);
+        return Ok(place);
+    }
+    if let Some(Some(place)) = with(|a| {
+        if a.h != owner || !a.on_gallery() {
+            return None;
+        }
+        a.gallery_rename_target(path)
+            .map(|(rect, display)| Placement {
+                rect,
+                display,
+                font_size: a.px(12),
+                folder: false,
+                dark: a.dark,
+            })
+    }) {
+        let _ = UpdateWindow(owner);
+        return Ok(place);
+    }
     let found = with(|a| {
         if a.h != owner || !a.on_home() {
             return false;
@@ -316,10 +348,22 @@ pub(crate) unsafe fn rename(owner: HWND, view: &IFolderView2) -> Result<()> {
             ));
         }
     }
+    rename_item(owner, &path, Some(view))
+}
+
+pub(crate) unsafe fn rename_path(owner: HWND, path: &str) -> Result<()> {
+    if ACTIVE.with(|active| active.replace(true)) {
+        return Ok(());
+    }
+    let _active = Active;
+    rename_item(owner, path, None)
+}
+
+unsafe fn rename_item(owner: HWND, path: &str, view: Option<&IFolderView2>) -> Result<()> {
     // A Home row belongs to the virtual Home namespace even when it exposes a
     // filesystem path. Rename the actual item in its parent folder, not Home's
     // Recent/Favorites wrapper (which need not support filesystem operations).
-    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(&path), None)?;
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
     let place = placement(owner, &path)?;
     let original =
         location::name(&item, SIGDN_PARENTRELATIVEEDITING).unwrap_or_else(|| place.display.clone());
@@ -386,15 +430,24 @@ pub(crate) unsafe fn rename(owner: HWND, view: &IFolderView2) -> Result<()> {
     op.SetOwnerWindow(owner)?;
     // Keep error/conflict/permission UI enabled; the Shell owns validation and undo.
     op.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
-    op.RenameItem(&item, &HSTRING::from(&name), None)?;
+    let tracker = view.is_none().then(crate::files::undo::tracker);
+    op.RenameItem(&item, &HSTRING::from(&name), tracker.as_ref())?;
     op.PerformOperations()?;
     if op.GetAnyOperationsAborted()?.as_bool() {
         return Ok(());
     }
-    let shell: IShellView = view.cast()?;
-    let _ = shell.Refresh();
+    if let Some(view) = view {
+        let shell: IShellView = view.cast()?;
+        let _ = shell.Refresh();
+    }
     with(|a| {
-        a.library.request(a.h, a.scale);
+        if a.on_files() {
+            a.files_refresh();
+        } else if a.on_gallery() {
+            a.gallery_library.request(a.h, true);
+        } else {
+            a.library.request(a.h, a.scale);
+        }
         a.redraw();
     });
     Ok(())

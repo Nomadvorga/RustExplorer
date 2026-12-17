@@ -1,4 +1,4 @@
-//! UIA for the currently painted Home viewport. This is intentionally not a
+//! UIA for the currently painted filesystem/Home/Gallery viewport. This is not a
 //! provider for the hidden Shell view, offscreen items, or custom popup menus.
 //!
 //! Integration: declare `pub(crate) mod accessibility;` in home.rs; call
@@ -62,6 +62,7 @@ enum Key {
     Files,
     Sections,
     Item(String),
+    Column(usize),
     Section(usize),
     Expander(bool), // true = folders
 }
@@ -126,8 +127,8 @@ impl Context {
         // application's retire/refresh hook has run. Reentrant borrows fail.
         crate::with(|a| {
             a.h.0 as usize == self.hwnd
-                && a.on_home()
-                && a.tab().view.inner.as_raw() as usize == self.view
+                && a.tab().custom_view()
+                && a.tab().view.identity() == self.view
         })
         .ok_or_else(rejected)?
         .then_some(())
@@ -166,6 +167,7 @@ impl Context {
     ISelectionItemProvider,
     ISelectionProvider,
     IExpandCollapseProvider,
+    IScrollProvider,
     Agile = false
 )]
 struct Node {
@@ -199,6 +201,74 @@ impl Node_Impl {
         self.element()?;
         let key = self.key.clone();
         let result = crate::with(|a| unsafe {
+            if a.on_files() {
+                if let Key::Column(index) = &key {
+                    if action == Action::Invoke {
+                        a.files_action(&format!("file:sort:{index}"));
+                    } else if action == Action::Focus {
+                        a.tabs[a.index].files.as_mut().unwrap().header = *index;
+                        a.focus_area = FocusArea::Header;
+                        SetFocus(Some(a.h));
+                        a.redraw();
+                    } else {
+                        return Err(unsupported());
+                    }
+                    return Ok(());
+                }
+                if let Key::Item(path) = &key {
+                    let files = a.tab().files.as_ref().ok_or_else(unavailable)?;
+                    let index = files
+                        .model
+                        .entries
+                        .iter()
+                        .position(|e| e.path.to_string_lossy() == path.as_str())
+                        .ok_or_else(unavailable)?;
+                    let selected = files.page.selected.contains(&index);
+                    match action {
+                        Action::Select => a.files_select(Some(index), false, false),
+                        Action::Add if !selected => a.files_select(Some(index), true, false),
+                        Action::Remove if selected => a.files_select(Some(index), true, false),
+                        Action::Focus => {
+                            let files = a.tabs[a.index].files.as_mut().unwrap();
+                            files.page.cursor = Some(index);
+                            files.page.ensure_visible(index);
+                            a.focus_area = FocusArea::Files;
+                            SetFocus(Some(a.h));
+                            a.redraw();
+                        }
+                        Action::Invoke => a.files_open(index, false),
+                        Action::Add | Action::Remove => {}
+                        _ => return Err(unsupported()),
+                    }
+                    return Ok(());
+                }
+            }
+            if a.on_gallery() {
+                if let Key::Item(path) = &key {
+                    let index = a
+                        .gallery_library
+                        .entries
+                        .iter()
+                        .position(|e| e.path == *path)
+                        .ok_or_else(unavailable)?;
+                    let selected = a.tab().gallery.selected.contains(&index);
+                    match action {
+                        Action::Select => a.gallery_select(Some(index), false, false),
+                        Action::Add if !selected => a.gallery_select(Some(index), true, false),
+                        Action::Remove if selected => a.gallery_select(Some(index), true, false),
+                        Action::Focus => {
+                            a.tabs[a.index].gallery.cursor = Some(index);
+                            a.focus_area = FocusArea::Files;
+                            SetFocus(Some(a.h));
+                            a.redraw();
+                        }
+                        Action::Invoke => a.gallery_open(&format!("gallery:item:{index}")),
+                        Action::Add | Action::Remove => {}
+                        _ => return Err(unsupported()),
+                    }
+                    return Ok(());
+                }
+            }
             match (&key, action) {
                 (Key::Item(path), Action::Focus) => {
                     let page = &mut a.tabs[a.index].home;
@@ -247,14 +317,7 @@ impl Node_Impl {
                         let target = entry.path.clone();
                         // Unlike App::go, this boundary must preserve navigation
                         // errors for the caller rather than merely show a dialog.
-                        let tab = &mut a.tabs[a.index];
-                        tab.view.navigate(&target)?;
-                        tab.queued.clear();
-                        tab.query.clear();
-                        tab.results = None;
-                        tab.pending = Some(0);
-                        a.focus_area = FocusArea::Files;
-                        a.redraw();
+                        a.go(target, 0);
                         Ok(())
                     } else {
                         let result = ShellExecuteW(
@@ -369,9 +432,10 @@ impl Simple_Impl for Node_Impl {
             output(out, ptr::null_mut())?;
             let provider = self.context.node(&self.element()?.1);
             let pattern: Option<IUnknown> = match (&self.key, id) {
-                (Key::Item(_) | Key::Section(_) | Key::Expander(_), UIA_InvokePatternId) => {
-                    Some(provider.cast::<IInvokeProvider>()?.cast()?)
-                }
+                (
+                    Key::Item(_) | Key::Column(_) | Key::Section(_) | Key::Expander(_),
+                    UIA_InvokePatternId,
+                ) => Some(provider.cast::<IInvokeProvider>()?.cast()?),
                 (Key::Item(_) | Key::Section(_), UIA_SelectionItemPatternId) => {
                     Some(provider.cast::<ISelectionItemProvider>()?.cast()?)
                 }
@@ -380,6 +444,11 @@ impl Simple_Impl for Node_Impl {
                 }
                 (Key::Expander(_), UIA_ExpandCollapsePatternId) => {
                     Some(provider.cast::<IExpandCollapseProvider>()?.cast()?)
+                }
+                (Key::Files, UIA_ScrollPatternId)
+                    if crate::with(|a| a.on_files()).unwrap_or(false) =>
+                {
+                    Some(provider.cast::<IScrollProvider>()?.cast()?)
                 }
                 _ => None,
             };
@@ -396,6 +465,7 @@ impl Simple_Impl for Node_Impl {
                 Key::Folders | Key::Files => UIA_ListControlTypeId,
                 Key::Sections => UIA_TabControlTypeId,
                 Key::Item(_) => UIA_ListItemControlTypeId,
+                Key::Column(_) => UIA_HeaderItemControlTypeId,
                 Key::Section(_) => UIA_TabItemControlTypeId,
                 _ => UIA_ButtonControlTypeId,
             };
@@ -413,7 +483,7 @@ impl Simple_Impl for Node_Impl {
                 UIA_IsKeyboardFocusablePropertyId => VARIANT::from(e.focusable),
                 UIA_IsInvokePatternAvailablePropertyId => VARIANT::from(matches!(
                     self.key,
-                    Key::Item(_) | Key::Section(_) | Key::Expander(_)
+                    Key::Item(_) | Key::Column(_) | Key::Section(_) | Key::Expander(_)
                 )),
                 UIA_IsSelectionItemPatternAvailablePropertyId => {
                     VARIANT::from(matches!(self.key, Key::Item(_) | Key::Section(_)))
@@ -425,6 +495,9 @@ impl Simple_Impl for Node_Impl {
                 UIA_IsExpandCollapsePatternAvailablePropertyId => {
                     VARIANT::from(matches!(self.key, Key::Expander(_)))
                 }
+                UIA_IsScrollPatternAvailablePropertyId => VARIANT::from(
+                    self.key == Key::Files && crate::with(|a| a.on_files()).unwrap_or(false),
+                ),
                 UIA_HasKeyboardFocusPropertyId => {
                     VARIANT::from(snapshot.focus.as_ref() == Some(&self.key))
                 }
@@ -664,6 +737,86 @@ impl ISelectionProvider_Impl for Node_Impl {
         .into())
     }
 }
+impl Node_Impl {
+    fn file_scroll(&self) -> Result<(f64, f64)> {
+        self.element()?;
+        if self.key != Key::Files {
+            return Err(unsupported());
+        }
+        crate::with(|a| a.tab().files.as_ref().map(|f| f.page.scroll_state()))
+            .flatten()
+            .ok_or_else(unsupported)
+    }
+    fn file_scroll_to(&self, percent: f64) -> Result<()> {
+        self.file_scroll()?;
+        crate::with(|a| unsafe {
+            let files = a.tabs[a.index].files.as_mut().ok_or_else(unsupported)?;
+            files.page.scroll_to(percent);
+            InvalidateRect(Some(a.h), Some(&a.body()), false);
+            Ok(())
+        })
+        .ok_or_else(rejected)?
+    }
+}
+impl IScrollProvider_Impl for Node_Impl {
+    fn Scroll(&self, horizontal: ScrollAmount, vertical: ScrollAmount) -> Result<()> {
+        if horizontal != ScrollAmount_NoAmount {
+            return Err(unsupported());
+        }
+        let (percent, fraction) = self.file_scroll()?;
+        let pages = match vertical {
+            ScrollAmount_NoAmount => 0.0,
+            ScrollAmount_LargeDecrement => -0.9,
+            ScrollAmount_LargeIncrement => 0.9,
+            ScrollAmount_SmallDecrement => -0.1,
+            ScrollAmount_SmallIncrement => 0.1,
+            _ => return Err(Error::from_hresult(E_INVALIDARG)),
+        };
+        if fraction >= 1.0 && pages != 0.0 {
+            return Err(unsupported());
+        }
+        self.file_scroll_to(
+            (percent + pages * fraction * 100.0 / (1.0 - fraction).max(0.001)).clamp(0.0, 100.0),
+        )
+    }
+    fn SetScrollPercent(&self, horizontal: f64, vertical: f64) -> Result<()> {
+        self.file_scroll()?;
+        if horizontal != -1.0
+            || !vertical.is_finite()
+            || (vertical != -1.0 && !(0.0..=100.0).contains(&vertical))
+        {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        if vertical == -1.0 {
+            Ok(())
+        } else {
+            self.file_scroll_to(vertical)
+        }
+    }
+    fn HorizontalScrollPercent(&self) -> Result<f64> {
+        self.file_scroll()?;
+        Ok(-1.0)
+    }
+    fn VerticalScrollPercent(&self) -> Result<f64> {
+        let (p, f) = self.file_scroll()?;
+        Ok(if f >= 1.0 { -1.0 } else { p })
+    }
+    fn HorizontalViewSize(&self) -> Result<f64> {
+        self.file_scroll()?;
+        Ok(100.0)
+    }
+    fn VerticalViewSize(&self) -> Result<f64> {
+        Ok(self.file_scroll()?.1.clamp(0.0, 1.0) * 100.0)
+    }
+    fn HorizontallyScrollable(&self) -> Result<BOOL> {
+        self.file_scroll()?;
+        Ok(false.into())
+    }
+    fn VerticallyScrollable(&self) -> Result<BOOL> {
+        Ok((self.file_scroll()?.1 < 1.0).into())
+    }
+}
+
 impl IExpandCollapseProvider_Impl for Node_Impl {
     fn Expand(&self) -> Result<()> {
         self.action(Action::Expand)
@@ -855,6 +1008,13 @@ pub(crate) unsafe fn get_object(hwnd: HWND, w: WPARAM, l: LPARAM) -> Option<LRES
 }
 
 unsafe fn capture(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
+    if a.h == hwnd && a.on_files() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+        return capture_files(a, hwnd);
+    }
+    if a.h == hwnd && a.on_gallery() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    {
+        return capture_gallery(a, hwnd);
+    }
     if a.h != hwnd || !a.on_home() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return None;
     }
@@ -996,8 +1156,167 @@ unsafe fn capture(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
         None
     };
     let focus = desired.filter(|key| elements.iter().any(|e| &e.key == key));
-    Some((
-        a.tab().view.inner.as_raw() as usize,
-        Snapshot { elements, focus },
-    ))
+    Some((a.tab().view.identity(), Snapshot { elements, focus }))
+}
+
+unsafe fn capture_gallery(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
+    let body = a.body();
+    if !a
+        .hits
+        .iter()
+        .any(|(r, id)| id == "gallery:background" && *r == body)
+    {
+        return None;
+    }
+    let mut origin = POINT::default();
+    if !ClientToScreen(hwnd, &mut origin).as_bool() {
+        return None;
+    }
+    let screen = |mut r: RECT| {
+        OffsetRect(&mut r, origin.x, origin.y);
+        r
+    };
+    let root = Element {
+        key: Key::Home,
+        parent: Key::Home,
+        id: 0,
+        name: "Галерея".into(),
+        description: "Видимые изображения системной коллекции".into(),
+        rect: screen(body),
+        selected: false,
+        expanded: true,
+        focusable: true,
+    };
+    let mut elements = vec![
+        root.clone(),
+        Element {
+            key: Key::Files,
+            parent: Key::Home,
+            name: "Изображения".into(),
+            ..root
+        },
+    ];
+    let page = &a.tab().gallery;
+    for (r, id) in &a.hits {
+        let Some(index) = id
+            .strip_prefix("gallery:item:")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(entry) = a.gallery_library.entries.get(index) else {
+            continue;
+        };
+        let mut clipped = RECT::default();
+        if !IntersectRect(&mut clipped, r, &body).as_bool() {
+            continue;
+        }
+        elements.push(Element {
+            key: Key::Item(entry.path.clone()),
+            parent: Key::Files,
+            id: 0,
+            name: entry.name.clone(),
+            description: entry.path.clone(),
+            rect: screen(clipped),
+            selected: page.selected.contains(&index),
+            expanded: false,
+            focusable: true,
+        });
+    }
+    let focus = if GetFocus() == hwnd && a.editing == 0 && a.focus_area == FocusArea::Files {
+        page.cursor
+            .and_then(|i| a.gallery_library.entries.get(i))
+            .map(|e| Key::Item(e.path.clone()))
+            .filter(|key| elements.iter().any(|e| &e.key == key))
+            .or(Some(Key::Home))
+    } else {
+        None
+    };
+    Some((a.tab().view.identity(), Snapshot { elements, focus }))
+}
+
+unsafe fn capture_files(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
+    let body = a.body();
+    let files = a.tab().files.as_ref()?;
+    let mut origin = POINT::default();
+    if !ClientToScreen(hwnd, &mut origin).as_bool() {
+        return None;
+    }
+    let screen = |mut r: RECT| {
+        OffsetRect(&mut r, origin.x, origin.y);
+        r
+    };
+    let root = Element {
+        key: Key::Home,
+        parent: Key::Home,
+        id: 0,
+        name: a.tab().title.clone(),
+        description: a.tab().path.clone(),
+        rect: screen(body),
+        selected: false,
+        expanded: true,
+        focusable: true,
+    };
+    let mut elements = vec![
+        root.clone(),
+        Element {
+            key: Key::Files,
+            parent: Key::Home,
+            name: "Файлы".into(),
+            ..root
+        },
+    ];
+    for (rect, id) in &a.hits {
+        let Some(index) = id
+            .strip_prefix("file:sort:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|i| *i < 4)
+        else {
+            continue;
+        };
+        elements.push(Element {
+            key: Key::Column(index),
+            parent: Key::Files,
+            id: 0,
+            name: ["Имя", "Дата изменения", "Тип", "Размер"][index].into(),
+            description: String::new(),
+            rect: screen(*rect),
+            selected: false,
+            expanded: false,
+            focusable: true,
+        });
+    }
+    for (index, rect) in files.page.visible() {
+        let Some(entry) = files.model.entries.get(*index) else {
+            continue;
+        };
+        let mut clipped = RECT::default();
+        if !IntersectRect(&mut clipped, rect, &body).as_bool() {
+            continue;
+        }
+        let path = entry.path.to_string_lossy().into_owned();
+        elements.push(Element {
+            key: Key::Item(path.clone()),
+            parent: Key::Files,
+            id: 0,
+            name: entry.name.clone(),
+            description: path,
+            rect: screen(clipped),
+            selected: files.page.selected.contains(index),
+            expanded: false,
+            focusable: true,
+        });
+    }
+    let focus = if GetFocus() == hwnd && a.editing == 0 && a.focus_area == FocusArea::Files {
+        files
+            .page
+            .cursor
+            .and_then(|i| files.model.entries.get(i))
+            .map(|e| Key::Item(e.path.to_string_lossy().into_owned()))
+            .filter(|key| elements.iter().any(|e| &e.key == key))
+            .or(Some(Key::Home))
+    } else {
+        None
+    };
+    Some((a.tab().view.identity(), Snapshot { elements, focus }))
 }

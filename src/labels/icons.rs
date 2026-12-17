@@ -541,9 +541,8 @@ impl<'a> CommandIcon<'a> {
                 line(7., 8., 14., 1.);
             }
             "view" if self.toolbar => {
-                for y in [2., 9.] {
-                    frame(0., y, 5., y + 4., 2.);
-                    line(8., y + 1., 15., y + 1.);
+                for y in [3., 6., 9., 12.] {
+                    line(0., y, 15., y);
                 }
             }
             "view" | "mode:5" => {

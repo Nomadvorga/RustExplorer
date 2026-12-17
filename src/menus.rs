@@ -153,7 +153,71 @@ pub unsafe fn route(m: &MSG) -> bool {
     if down(VK_SHIFT) && !keyboard {
         return false;
     }
+    crate::diagnostics::trace(format!(
+        "Context input: message={} hwnd={:?} keyboard={keyboard}",
+        m.message, m.hwnd
+    ));
     if keyboard {
+        let files = with(|a| {
+            if a.editing != 0 || !a.on_files() || a.focus_area != FocusArea::Files || m.hwnd != a.h
+            {
+                return None;
+            }
+            let page = &a.tab().files.as_ref()?.page;
+            let id = page
+                .cursor
+                .map(|i| format!("file:item:{i}"))
+                .unwrap_or_else(|| "file:background".into());
+            let body = a.body();
+            let anchor = a.hits.iter().find(|(_, hit)| hit == &id).map_or(
+                POINT {
+                    x: body.left + a.px(40),
+                    y: body.top + a.px(48),
+                },
+                |(r, _)| POINT {
+                    x: r.left,
+                    y: r.bottom,
+                },
+            );
+            Some((a.h, anchor, id))
+        })
+        .flatten();
+        if let Some((owner, anchor, id)) = files {
+            files::menu(owner, anchor, &id);
+            return true;
+        }
+        let gallery = with(|a| {
+            if a.editing != 0
+                || !a.on_gallery()
+                || a.focus_area != FocusArea::Files
+                || m.hwnd != a.h
+            {
+                return None;
+            }
+            let id = a
+                .tab()
+                .gallery
+                .cursor
+                .map(|i| format!("gallery:item:{i}"))
+                .unwrap_or_else(|| "gallery:background".into());
+            let body = a.body();
+            let anchor = a.hits.iter().find(|(_, hit)| hit == &id).map_or(
+                POINT {
+                    x: body.left + a.px(40),
+                    y: body.top + a.px(48),
+                },
+                |(r, _)| POINT {
+                    x: r.left,
+                    y: r.bottom,
+                },
+            );
+            Some((a.h, anchor, id))
+        })
+        .flatten();
+        if let Some((owner, anchor, id)) = gallery {
+            gallery::menu(owner, anchor, &id);
+            return true;
+        }
         let home = with(|a| {
             if a.editing != 0 || !a.on_home() || a.focus_area != FocusArea::Files || m.hwnd != a.h {
                 return None;
@@ -207,7 +271,7 @@ pub unsafe fn route(m: &MSG) -> bool {
         return false;
     }
     let Some((owner, inner, dark, search, selection, body)) = with(|a| {
-        if a.editing != 0 || a.tabs.is_empty() {
+        if a.editing != 0 || a.tabs.is_empty() || a.on_files() {
             return None;
         }
         let t = a.tab();

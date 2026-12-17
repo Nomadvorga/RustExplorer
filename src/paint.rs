@@ -1,6 +1,51 @@
 use super::*;
 use labels::{CommandIcon, Label};
 
+#[derive(Default)]
+pub struct Buffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+    size: (i32, i32),
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.is_invalid() {
+                SelectObject(self.dc, self.original);
+                DeleteObject(self.bitmap.into());
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+impl Buffer {
+    unsafe fn prepare(&mut self, target: HDC, width: i32, height: i32) -> Option<HDC> {
+        if self.size == (width, height) && !self.dc.is_invalid() {
+            return Some(self.dc);
+        }
+        let dc = CreateCompatibleDC(Some(target));
+        if dc.is_invalid() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(target, width, height);
+        if bitmap.is_invalid() {
+            DeleteDC(dc);
+            return None;
+        }
+        let original = SelectObject(dc, bitmap.into());
+        *self = Self {
+            dc,
+            bitmap,
+            original,
+            size: (width, height),
+        };
+        Some(dc)
+    }
+}
+
 fn mix(start: u32, end: u32, t: f32) -> u32 {
     if t <= 0. {
         return start;
@@ -112,6 +157,9 @@ pub(super) unsafe fn text(
     if s.is_empty() {
         return;
     }
+    if !RectVisible(dc, &r).as_bool() {
+        return;
+    }
     let f = make_font(size, glyph, bold, ANTIALIASED_QUALITY);
     let old = SelectObject(dc, f.into());
     SetBkMode(dc, TRANSPARENT);
@@ -126,7 +174,51 @@ pub(super) unsafe fn text(
     DeleteObject(f.into());
 }
 impl App {
+    fn button_tip(&self, id: &str) -> Option<String> {
+        let text = match id {
+            "newtab" => "Добавить новую вкладку (CTRL+T)",
+            "min" => "Свернуть",
+            "max" if self.maximized => "Восстановить",
+            "max" => "Развернуть",
+            "exit" => "Закрыть",
+            "back" => "Назад (ALT + СТРЕЛКА ВЛЕВО)",
+            "forward" => "Вперёд (ALT + СТРЕЛКА ВПРАВО)",
+            "up" => {
+                return Some(
+                    self.tab()
+                        .crumbs
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .map(|(name, _)| format!("Вверх до \"{name}\" (ALT + СТРЕЛКА ВВЕРХ)"))
+                        .unwrap_or_else(|| "На один уровень вверх (ALT + СТРЕЛКА ВВЕРХ)".into()),
+                );
+            }
+            "refresh" => return Some(format!("Обновить \"{}\" (F5)", self.tab().title)),
+            "new" => "Создание элемента в текущей папке.",
+            "cut" => "Вырезать (CTRL+X)",
+            "copy" => "Копировать (CTRL+C)",
+            "paste" => "Вставить (CTRL+V)",
+            "rename" => "Переименовать (F2)",
+            "share" => "Поделиться",
+            "delete" => "Удалить (DELETE)",
+            "sort" => "Возможности сортировки и группировки.",
+            "view" => "Параметры макета и просмотра.",
+            "filter" => "Фильтрация элементов по типу файла.",
+            "more" => "Подробнее",
+            "panel" => "Отображение или скрытие области сведений (ALT+SHIFT+P)",
+            "clear" => "Очистить поиск",
+            _ if id.starts_with('!') => "Закрыть вкладку (CTRL+W)",
+            _ => return None,
+        };
+        Some(text.into())
+    }
+
     unsafe fn button(&mut self, dc: HDC, r: RECT, id: &str, glyph: &str, size: i32, enabled: bool) {
+        if let Some(text) = self.button_tip(id) {
+            // Disabled commands still explain their purpose, as in Explorer.
+            self.tips.push((r, text));
+        }
         let expanded = !id.is_empty() && self.open_crumb == id;
         let mut col = if self.dark { 0xf2f2f2 } else { 0x191919 };
         if !enabled {
@@ -179,7 +271,16 @@ impl App {
                 } else {
                     (240 - v) * 0x10101
                 };
-                fill(dc, r, bg, self.px(8));
+                fill(
+                    dc,
+                    r,
+                    bg,
+                    if matches!(id, "min" | "max" | "exit") {
+                        0
+                    } else {
+                        self.px(8)
+                    },
+                );
             }
         }
         let glyph = if expanded && id.starts_with("folders:") {
@@ -192,7 +293,7 @@ impl App {
             ink_rect.top += self.px(1);
             ink_rect.bottom += self.px(1);
         }
-        if matches!(id, "newtab" | "min") {
+        if id == "min" {
             ink_rect.left += self.px(1);
             ink_rect.right += self.px(1);
             ink_rect.top += self.px(1);
@@ -200,15 +301,47 @@ impl App {
         }
         text(dc, ink_rect, glyph, col, self.px(size), true, false);
     }
-    pub unsafe fn paint(&mut self, dest: HDC) {
+    pub unsafe fn paint(&mut self, dest: HDC, dirty: RECT) {
         if self.tabs.is_empty() {
             return;
         }
         let w = self.width;
         let h = self.height;
-        let dc = CreateCompatibleDC(Some(dest));
-        let bmp = CreateCompatibleBitmap(dest, self.px(w) + 1, self.px(h) + 1);
-        let old = SelectObject(dc, bmp.into());
+        let Some(dc) = self.buffer.prepare(dest, self.px(w) + 1, self.px(h) + 1) else {
+            return;
+        };
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        let body = self.body();
+        if (self.on_gallery() || self.on_files())
+            && dirty.left >= body.left
+            && dirty.top >= body.top
+            && dirty.right <= body.right
+            && dirty.bottom <= body.bottom
+        {
+            if self.on_files() {
+                self.paint_files(dc);
+            } else {
+                self.paint_gallery(dc);
+            }
+            BitBlt(
+                dest,
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top,
+                Some(dc),
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
+            RestoreDC(dc, saved);
+            return;
+        }
+        self.tips.clear();
         let focus = self.activation.value();
         let (base, bar, field, bg, fg, line, faint) = if self.dark {
             (
@@ -226,7 +359,18 @@ impl App {
             )
         };
         let tab_edge = mix(0x1d1d1d, 0x190b00, focus);
-        self.hits.clear();
+        let home_body = self.body();
+        let home_dirty = dirty.left < home_body.right
+            && dirty.right > home_body.left
+            && dirty.top < home_body.bottom
+            && dirty.bottom > home_body.top;
+        if self.on_home() && !home_dirty {
+            self.hits.retain(|(_, id)| id.starts_with("home:"));
+        } else if self.on_files() && !home_dirty {
+            self.hits.retain(|(_, id)| id.starts_with("file:"));
+        } else {
+            self.hits.clear();
+        }
         let mut labels = Vec::with_capacity(12);
         fill(dc, self.rect(0, 0, w, h), bg, 0);
         fill(dc, self.rect(0, 0, w, 40 - self.header_offset()), base, 0);
@@ -315,7 +459,7 @@ impl App {
                 }
                 self.button(
                     dc,
-                    self.header_rect(x + width - 31, 12, 22, 23),
+                    self.header_rect(x + width - 36, 12, 32, 24),
                     &format!("!{i}"),
                     "\u{e8bb}",
                     9,
@@ -326,7 +470,7 @@ impl App {
         }
         self.button(
             dc,
-            self.header_rect(x + 6, 8, 32, 32),
+            self.header_rect(x + 7, 13, 32, 24),
             "newtab",
             "\u{e710}",
             12,
@@ -350,12 +494,17 @@ impl App {
         for (i, id, g, enabled) in [
             (0, "back", "\u{e72b}", !self.tab().back.is_empty()),
             (1, "forward", "\u{e72a}", !self.tab().forward.is_empty()),
-            (2, "up", "\u{e74a}", true),
+            (
+                2,
+                "up",
+                "\u{e74a}",
+                self.tab().pending.is_none() && self.tab().parent.is_some(),
+            ),
             (3, "refresh", "\u{e72c}", true),
         ] {
             self.button(
                 dc,
-                self.header_rect(7 + i * 48, 44, 40, 40),
+                self.header_rect(11 + i * 48, 48, 32, 32),
                 id,
                 g,
                 12,
@@ -603,7 +752,9 @@ impl App {
                 x
             };
             let width = if short { 42 } else { width };
-            let enabled = (id != "new" || self.tab().can_create()) && !(home && id == "sort");
+            let enabled = (id != "new" || self.tab().can_create())
+                && !((home || self.on_gallery()) && id == "sort")
+                && !(self.on_gallery() && id == "view");
             let ink = if enabled {
                 fg
             } else if self.dark {
@@ -638,9 +789,10 @@ impl App {
                 ));
             }
             if id != "panel" {
+                let arrow_x = x + width - if id == "filter" { 28 } else { 20 };
                 text(
                     dc,
-                    self.header_rect(x + width - 20, 95, 14, 36),
+                    self.header_rect(arrow_x, 95, 14, 36),
                     "\u{e70d}",
                     ink,
                     self.px(8),
@@ -658,7 +810,7 @@ impl App {
             (5, "delete", "\u{e74d}"),
         ] {
             let enabled = if id == "paste" {
-                !home
+                (self.on_files() || !self.tab().custom_view())
                     && windows::Win32::System::DataExchange::IsClipboardFormatAvailable(
                         CF_HDROP.0 as u32,
                     )
@@ -696,21 +848,25 @@ impl App {
             );
         }
         let header = self.rect(0, 0, w, 136 - self.header_offset());
-        labels::draw(&mut self.labels, dc, header, &labels, &icons);
+        if RectVisible(dc, &header).as_bool() {
+            labels::draw(&mut self.labels, dc, header, &labels, &icons);
+        }
         if self.side_visible {
             let side = self.side_rect();
-            let saved = SaveDC(dc);
-            IntersectClipRect(dc, side.left, side.top, side.right, side.bottom);
-            self.side.paint(
-                dc,
-                side,
-                self.scale,
-                self.dark,
-                &self.tabs[self.index].path,
-                self.mouse,
-                keyboard && self.focus_area == FocusArea::Tree,
-            );
-            RestoreDC(dc, saved);
+            if RectVisible(dc, &side).as_bool() {
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, side.left, side.top, side.right, side.bottom);
+                self.side.paint(
+                    dc,
+                    side,
+                    self.scale,
+                    self.dark,
+                    &self.tabs[self.index].path,
+                    self.mouse,
+                    keyboard && self.focus_area == FocusArea::Tree,
+                );
+                RestoreDC(dc, saved);
+            }
             fill(
                 dc,
                 self.content_rect(self.side_width, 3),
@@ -724,10 +880,16 @@ impl App {
                 0,
             );
         }
-        if home {
+        if home && home_dirty {
             self.paint_home(dc);
         }
-        if self.panel != 0 {
+        if self.on_gallery() && home_dirty {
+            self.paint_gallery(dc);
+        }
+        if self.on_files() && home_dirty {
+            self.paint_files(dc);
+        }
+        if self.panel != 0 && RectVisible(dc, &self.content_rect(w - 290, 290)).as_bool() {
             self.preview.paint(
                 dc,
                 self.content_rect(w - 290, 290),
@@ -758,12 +920,51 @@ impl App {
         let mut bounds = self.rect(14, h - 24, w - 80, 24);
         let item_count = if home {
             self.home_item_count()
+        } else if self.on_gallery() {
+            self.gallery_library.entries.len()
         } else {
             self.counts.0 as usize
         };
-        for label in [format!("Элементов: {}", item_count), selection] {
-            if label.is_empty() || bounds.left >= bounds.right {
+        let search_status = self
+            .tab()
+            .results
+            .as_ref()
+            .map(|search| {
+                if search.is_incomplete() {
+                    "Поиск прерван; обновите результаты"
+                } else if search.is_pending() && search.is_indexing() {
+                    "Индексация папки и поиск…"
+                } else if search.is_pending() {
+                    match search.backend() {
+                        find::SearchBackend::Index => "Поиск по встроенному индексу…",
+                        find::SearchBackend::Everything => "Поиск по индексу…",
+                        _ => "Выполняется поиск…",
+                    }
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or_else(|| {
+                self.tab().files.as_ref().map_or("", |files| {
+                    if files.model.error.is_some() {
+                        "Не удалось прочитать папку"
+                    } else if files.model.loading {
+                        "Загрузка файлов…"
+                    } else {
+                        ""
+                    }
+                })
+            });
+        for label in [
+            format!("Элементов: {}", item_count),
+            selection,
+            search_status.into(),
+        ] {
+            if bounds.left >= bounds.right {
                 break;
+            }
+            if label.is_empty() {
+                continue;
             }
             let mut label: Vec<_> = label.encode_utf16().collect();
             let mut size = SIZE::default();
@@ -793,7 +994,7 @@ impl App {
         }
         SelectObject(dc, previous);
         DeleteObject(face.into());
-        if !home {
+        if self.on_files() || !self.tab().custom_view() {
             let details = self.details_mode;
             fill(
                 dc,
@@ -834,17 +1035,15 @@ impl App {
         }
         BitBlt(
             dest,
-            0,
-            0,
-            self.px(w) + 1,
-            self.px(h) + 1,
+            dirty.left,
+            dirty.top,
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top,
             Some(dc),
-            0,
-            0,
+            dirty.left,
+            dirty.top,
             SRCCOPY,
         );
-        SelectObject(dc, old);
-        DeleteObject(bmp.into());
-        DeleteDC(dc);
+        RestoreDC(dc, saved);
     }
 }

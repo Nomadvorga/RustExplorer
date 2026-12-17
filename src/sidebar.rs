@@ -1,4 +1,4 @@
-use std::{fs, os::windows::fs::MetadataExt};
+use std::{cell::RefCell, collections::VecDeque, fs, os::windows::fs::MetadataExt};
 use windows::Win32::System::SystemServices::SFGAO_FOLDER;
 use windows::{
     core::{w, Interface, BSTR, HSTRING, PCWSTR},
@@ -13,7 +13,7 @@ use windows::{
                 VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_UP,
             },
             Shell::*,
-            WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON},
+            WindowsAndMessaging::{CopyIcon, DestroyIcon, DrawIconEx, DI_NORMAL, HICON},
         },
     },
 };
@@ -39,6 +39,84 @@ impl Drop for Icon {
             }
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct IconKey {
+    path: String,
+    metadata: Option<(u32, u64)>,
+    customization: Option<(u32, u64, u64)>,
+}
+
+thread_local! {
+    // The refresh worker retains one owned handle; snapshots own independent copies.
+    // No borrowed handles or shared, thread-unsafe Icon ownership leave this cache.
+    static ICONS: RefCell<VecDeque<(IconKey, Icon)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+unsafe fn cached_icon(key: IconKey, load: impl FnOnce() -> Icon) -> Icon {
+    let cached = ICONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.iter().position(|(stored, _)| stored == &key)?;
+        let entry = cache.remove(index)?;
+        let copy = CopyIcon(entry.1 .0).ok().map(Icon);
+        cache.push_back(entry);
+        copy
+    });
+    if let Some(icon) = cached {
+        return icon;
+    }
+    // Shell calls run without a RefCell borrow, including possible shell reentrancy.
+    let icon = load();
+    if !icon.0.is_invalid() {
+        if let Ok(copy) = CopyIcon(icon.0) {
+            ICONS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                // Discard older attributes for this path as well as evicting old paths.
+                cache.retain(|(stored, _)| stored.path != key.path);
+                while cache.len() >= 160 {
+                    cache.pop_front();
+                }
+                cache.push_back((key, Icon(copy)));
+            });
+        }
+    }
+    icon
+}
+
+unsafe fn place_icon(path: &str) -> (Icon, Option<IconKey>) {
+    let stamp = |metadata: fs::Metadata| {
+        (
+            metadata.file_attributes(),
+            metadata.creation_time(),
+            metadata.last_write_time(),
+        )
+    };
+    let namespace = path.starts_with("::") || path.starts_with("shell:");
+    let metadata = if namespace {
+        None
+    } else {
+        // Ordinary child-file changes do not invalidate the folder's icon.
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.file_attributes(), metadata.creation_time()))
+    };
+    if !namespace && metadata.is_none() {
+        // Retry inaccessible/replaced folders instead of preserving an old icon.
+        return (small_icon(path), None);
+    }
+    let key = IconKey {
+        path: path_key(path),
+        metadata,
+        customization: if namespace {
+            None
+        } else {
+            fs::metadata(std::path::Path::new(path).join("desktop.ini"))
+                .ok()
+                .map(stamp)
+        },
+    };
+    (cached_icon(key.clone(), || small_icon(path)), Some(key))
 }
 
 unsafe fn info(path: &str) -> SHFILEINFOW {
@@ -71,6 +149,7 @@ struct Row {
     key: String,
     title: String,
     icon: Icon,
+    icon_key: Option<IconKey>,
     depth: i32,
     pinned: bool,
     quick_access: bool,
@@ -85,6 +164,7 @@ impl Row {
             path,
             title,
             icon: Icon(HICON::default()),
+            icon_key: None,
             depth,
             pinned: false,
             quick_access: false,
@@ -95,7 +175,7 @@ impl Row {
 
     unsafe fn place(path: &str, title: &str) -> Self {
         let mut row = Self::folder(path.into(), title.into(), 0);
-        row.icon = Icon(info(path).hIcon);
+        (row.icon, row.icon_key) = place_icon(path);
         row
     }
 
@@ -233,29 +313,92 @@ impl Sidebar {
             *self = snapshot;
             return true;
         }
-        let pins: Vec<_> = snapshot.rows.drain(..).filter(|r| r.quick_access).collect();
-        if self
+        let mut pins = Vec::new();
+        let mut drives = Vec::new();
+        for row in snapshot.rows.drain(..) {
+            if row.quick_access {
+                pins.push(row);
+            } else if row.depth == 1 {
+                drives.push(row);
+            }
+        }
+        let pins_changed = !self
             .rows
             .iter()
             .filter(|r| r.quick_access)
-            .map(|r| (&r.path, &r.title, r.pinned))
-            .eq(pins.iter().map(|r| (&r.path, &r.title, r.pinned)))
-        {
-            return false;
+            .map(|r| (&r.path, &r.title, r.pinned, &r.icon_key))
+            .eq(pins
+                .iter()
+                .map(|r| (&r.path, &r.title, r.pinned, &r.icon_key)));
+        let drives_changed = self
+            .rows
+            .iter()
+            .position(|r| r.path == PC)
+            .is_some_and(|pc| {
+                !self.rows[pc + 1..]
+                    .iter()
+                    .take_while(|r| r.depth > 0)
+                    .filter(|r| r.depth == 1)
+                    .map(|r| (&r.path, &r.title))
+                    .eq(drives.iter().map(|r| (&r.path, &r.title)))
+                    && self.rows[pc].open
+            });
+        if pins_changed {
+            self.rows.retain(|r| !r.quick_access);
+            if let Some(i) = self.rows.iter().position(|r| r.path == PC) {
+                self.rows.splice(i..i, pins);
+            }
         }
-        self.rows.retain(|r| !r.quick_access);
-        if let Some(i) = self.rows.iter().position(|r| r.path == PC) {
-            self.rows.splice(i..i, pins);
+        if drives_changed {
+            if let Some(pc) = self.rows.iter().position(|r| r.path == PC) {
+                let count = self.rows[pc + 1..]
+                    .iter()
+                    .take_while(|r| r.depth > 0)
+                    .count();
+                let mut old: VecDeque<_> = self.rows.drain(pc + 1..pc + 1 + count).collect();
+                let mut branches = Vec::new();
+                while let Some(root) = old.pop_front() {
+                    let mut branch = vec![root];
+                    while old.front().is_some_and(|r| r.depth > 1) {
+                        branch.push(old.pop_front().unwrap());
+                    }
+                    branches.push(branch);
+                }
+                let mut replacement = Vec::new();
+                for mut drive in drives {
+                    if let Some(index) = branches.iter().position(|b| b[0].key == drive.key) {
+                        let mut branch = branches.remove(index);
+                        drive.open = branch[0].open;
+                        branch[0] = drive;
+                        replacement.extend(branch);
+                    } else {
+                        replacement.push(drive);
+                    }
+                }
+                self.rows.splice(pc + 1..pc + 1, replacement);
+            }
+        }
+        if pins_changed || drives_changed {
             self.hits.clear();
         }
-        true
+        pins_changed || drives_changed
     }
     pub unsafe fn new() -> Self {
-        let mut stock = SHSTOCKICONINFO {
-            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON, &mut stock);
+        let folder = cached_icon(
+            IconKey {
+                path: "stock:folder".into(),
+                metadata: None,
+                customization: None,
+            },
+            || {
+                let mut stock = SHSTOCKICONINFO {
+                    cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON, &mut stock);
+                Icon(stock.hIcon)
+            },
+        );
         let mut rows = vec![Row::place(crate::HOME, "Главная")];
         let gallery = Row::place(GALLERY, "Галерея");
         if !gallery.icon.0.is_invalid() {
@@ -275,7 +418,7 @@ impl Sidebar {
         }
         Self {
             rows,
-            folder: Icon(stock.hIcon),
+            folder,
             hits: Vec::new(),
             ..Default::default()
         }
@@ -283,6 +426,13 @@ impl Sidebar {
 
     pub fn on_bar(&self, p: POINT) -> bool {
         self.limit > 0 && inside(self.track, p)
+    }
+
+    pub fn hover_key(&self, p: POINT) -> Option<(usize, bool)> {
+        self.hits
+            .iter()
+            .find(|(_, r, _)| inside(*r, p))
+            .map(|(index, _, arrow)| (*index, inside(*arrow, p)))
     }
     // A divider belongs to the following item. That item starts at the
     // divider's slot and occupies two slots in the native tree's range.

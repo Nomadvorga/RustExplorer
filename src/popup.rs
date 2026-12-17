@@ -224,15 +224,15 @@ impl<'a> Menu<'a> {
             _ if bottom.is_empty() => 375,
             _ => 416,
         };
-        let tall = matches!(style, Style::Sort | Style::View);
-        let pad = if tall || matches!(style, Style::New | Style::Folders | Style::Filter) {
-            2
-        } else {
-            4
-        };
+        let compact_separators = matches!(style, Style::Sort | Style::View);
+        let pad =
+            if compact_separators || matches!(style, Style::New | Style::Folders | Style::Filter) {
+                2
+            } else {
+                4
+            };
         let row_height = |row: &Row| {
-            if tall
-                || (style == Style::More && row.submenu)
+            if (style == Style::More && row.submenu)
                 || (style == Style::Context && row.id == "more")
             {
                 40
@@ -258,8 +258,8 @@ impl<'a> Menu<'a> {
         let mut y = if strip_first { body_top } else { pad };
         for row in rows {
             if row.title.is_empty() {
-                lines.push(px(y + if tall { 1 } else { 4 }));
-                y += if tall { 3 } else { 9 };
+                lines.push(px(y + if compact_separators { 1 } else { 4 }));
+                y += if compact_separators { 3 } else { 9 };
             } else {
                 items.push(Item {
                     row,
@@ -675,14 +675,15 @@ impl<'a> Menu<'a> {
                     } else {
                         0
                     };
-                if row.checked && self.style == Style::Filter {
+                if row.checked {
                     icons.push(crate::labels::CommandIcon::radio(
                         rect(px(13), mid - px(8), px(29), mid + px(8)),
-                        if self.dark { 0xcfcfcf } else { muted },
+                        if self.style == Style::Filter && self.dark {
+                            0xcfcfcf
+                        } else {
+                            muted
+                        },
                     ));
-                } else if row.checked {
-                    SetDCBrushColor(dc, COLORREF(muted));
-                    let _ = Ellipse(dc, px(18), mid - px(2), px(24), mid + px(4));
                 }
                 let bounds = rect(px(gutter), mid - px(8), px(gutter + 16), mid + px(8));
                 if let Some(symbol) = image
@@ -1186,6 +1187,7 @@ unsafe fn show_at(
         Some(std::ptr::from_mut(&mut delay).cast()),
         Default::default(),
     );
+    let pointer_tolerance = px(2);
     let root = Panel::open(
         owner,
         menu,
@@ -1197,6 +1199,7 @@ unsafe fn show_at(
     let mut stack = vec![root];
     let mut pending: Option<(usize, usize)> = None;
     let mut choice = None;
+    let mut keyboard_pointer: Option<POINT> = None;
     SetCapture(h);
     let mut msg = MSG::default();
     while GetCapture() == h && GetFocus() == focus {
@@ -1224,6 +1227,23 @@ unsafe fn show_at(
         }
         let current = stack.last().unwrap();
         let menu = &current.menu;
+        if msg.message == WM_MOUSEMOVE && menu.keyboard.get() {
+            // Showing, painting or resizing a window can post WM_MOUSEMOVE
+            // without deliberate pointer input. Keep the keyboard selection
+            // until the pointer moves beyond a small, DPI-scaled tolerance.
+            let mut pointer = POINT::default();
+            if GetCursorPos(&mut pointer).is_ok()
+                && keyboard_pointer.is_some_and(|point| {
+                    (pointer.x - point.x).abs() <= pointer_tolerance
+                        && (pointer.y - point.y).abs() <= pointer_tolerance
+                })
+            {
+                continue;
+            }
+        }
+        if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            keyboard_pointer = None;
+        }
         if menu.page < menu.items.len() && msg.message == WM_MOUSEWHEEL {
             let delta = menu.wheel.get() + (msg.wParam.0 >> 16) as i16 as i32;
             menu.wheel.set(delta % 120);
@@ -1241,6 +1261,8 @@ unsafe fn show_at(
             continue;
         }
         if msg.message == WM_KEYDOWN {
+            let mut pointer = POINT::default();
+            keyboard_pointer = GetCursorPos(&mut pointer).ok().map(|_| pointer);
             KillTimer(Some(h), 1);
             pending = None;
             let key = VIRTUAL_KEY(msg.wParam.0 as u16);

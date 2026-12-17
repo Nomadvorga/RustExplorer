@@ -6,6 +6,7 @@ mod rename;
 mod render;
 pub use data::{Library, READY};
 pub(crate) use rename::rename;
+pub(crate) use rename::rename_path;
 
 #[derive(Default)]
 pub struct Page {
@@ -144,8 +145,8 @@ impl Tab {
         self.path.eq_ignore_ascii_case(HOME)
     }
     pub unsafe fn present(&self, h: HWND) {
-        self.view.show(!self.is_home());
-        if self.is_home() {
+        self.view.show(!self.custom_view());
+        if self.custom_view() {
             SetFocus(Some(h));
         } else {
             self.view.focus();

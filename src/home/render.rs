@@ -87,6 +87,12 @@ impl App {
         let accent = contrast.map_or(self.accent, |palette| palette.2);
         let highlight_text = contrast.map(|palette| palette.3);
         fill(dc, bounds, bg, 0);
+        // Only the three sections at the current theme/DPI can be reused.
+        // Dropping old bitmaps prevents monitor/theme changes growing GDI usage.
+        let art_size = px(148);
+        self.library
+            .art
+            .retain(|&(_, dark, size), _| dark == self.dark && size == art_size);
         let page = &mut self.tabs[self.index].home;
         let keyboard = page.keyboard && self.focus_area == FocusArea::Files && self.editing == 0;
         let entries = &self.library.entries;
@@ -121,6 +127,17 @@ impl App {
             let mut r = local(x, y, width, height);
             OffsetRect(&mut r, bounds.left, bounds.top);
             r
+        };
+        let in_view = |r: RECT| {
+            r.left < bounds.right
+                && r.right > bounds.left
+                && r.top < bounds.bottom
+                && r.bottom > bounds.top
+        };
+        // Focus rings extend three logical pixels outside an item's hit box.
+        let drawable = |mut r: RECT| {
+            InflateRect(&mut r, px(3), px(3));
+            in_view(r)
         };
         let mut labels = Vec::new();
         let ring = |mut r: RECT, diameter: i32, color, thickness: i32| {
@@ -163,12 +180,23 @@ impl App {
             }
         };
         let mut symbols = Vec::new();
-        let mut symbol = |r, s: &str, ink, size| {
-            symbols.push(Label::new(r, s, ink, px(size), false).symbol());
+        let mut symbol = |r: RECT, s: &str, ink, size| {
+            if r.right > 0
+                && r.left < bounds.right - bounds.left
+                && r.bottom > 0
+                && r.top < bounds.bottom - bounds.top
+            {
+                symbols.push(Label::new(r, s, ink, px(size), false).symbol());
+            }
         };
         let mut label = |x, y, width, height, s: &str, color, size, bold| {
             let r = local(x, y, width, height);
-            if r.right > r.left && r.bottom > 0 && r.top < px(h) {
+            if r.right > r.left
+                && r.right > 0
+                && r.left < bounds.right - bounds.left
+                && r.bottom > 0
+                && r.top < px(h)
+            {
                 let (ink, opacity) = if !high_contrast && color == dim && self.dark {
                     (fg, 197)
                 } else {
@@ -196,6 +224,9 @@ impl App {
         };
         for (y, closed, id) in toggles {
             let r = rect(14, y + 6, 36, 36);
+            if !drawable(r) {
+                continue;
+            }
             if keyboard && y == header && page.section_focus == Some(SectionFocus::Toggle) {
                 ring(rect(11, y + 3, 42, 42), 16, fg, 2);
             }
@@ -216,9 +247,11 @@ impl App {
             for (i, e) in entries[..folders].iter().enumerate() {
                 let x = (i % page.columns) as i32 * 284;
                 let y = (i / page.columns) as i32 * 60;
+                // This is the complete navigation/selection order, not just
+                // viewport hits. Keep it even when drawing the row is skipped.
                 page.visible.push((i, y + 45));
                 let r = rect(x + 14, y + 48, 264, 58);
-                if r.bottom < bounds.top || r.top >= bounds.bottom {
+                if !drawable(r) {
                     continue;
                 }
                 let hot = hit(r, format!("home:item:{i}"));
@@ -236,6 +269,9 @@ impl App {
         }
         for (i, (x, width, glyph, title)) in SECTIONS.into_iter().enumerate() {
             let mut r = rect(x, header + 9, width, 31);
+            if !drawable(r) {
+                continue;
+            }
             let hot = hit(r, format!("home:section:{i}"));
             if keyboard && page.section_focus == Some(SectionFocus::Tab(i)) {
                 ring(rect(x - 1, header + 9, width + 2, 31), 28, fg, 2);
@@ -291,7 +327,7 @@ impl App {
                 let y = header + 128 + row as i32 * 44;
                 page.visible.push((i, y - 23));
                 let r = rect(14, y - 20, w - 28, 40);
-                if r.bottom < bounds.top || r.top >= bounds.bottom {
+                if !drawable(r) {
                     continue;
                 }
                 let hot = hit(r, format!("home:item:{i}"));
@@ -327,18 +363,23 @@ impl App {
         } else if !page.hide_files && self.library.loaded {
             let section = page.section;
             let size = px(148);
-            let art = self
-                .library
-                .art
-                .entry((section, self.dark, size))
-                .or_insert_with(|| data::illustration(section, self.dark, size));
-            if let Some(image) = art {
-                image.draw(dc, rect((w + 1) / 2 - 74, header + 97, 148, 148));
+            let r = rect((w + 1) / 2 - 74, header + 97, 148, 148);
+            if in_view(r) {
+                let art = self
+                    .library
+                    .art
+                    .entry((section, self.dark, size))
+                    .or_insert_with(|| data::illustration(section, self.dark, size));
+                if let Some(image) = art {
+                    image.draw(dc, r);
+                }
             }
             let lines = EMPTY[section];
             for (n, line) in lines.iter().enumerate() {
                 let r = local(8, header + 243 + n as i32 * 20, w - 16 + w % 2, 20);
-                labels.push(Label::new(r, line, fg, px(12), n == 0).centered());
+                if r.bottom > 0 && r.top < bounds.bottom - bounds.top {
+                    labels.push(Label::new(r, line, fg, px(12), n == 0).centered());
+                }
             }
         }
         labels.extend(symbols);

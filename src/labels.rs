@@ -200,7 +200,18 @@ impl Renderer {
         labels: &[Label],
         icons: &[CommandIcon],
     ) -> Result<()> {
+        let mut clip = RECT::default();
+        GetClipBox(dc, &mut clip);
+        let visible = |rect: RECT| {
+            rect.left + bounds.left < clip.right
+                && rect.right + bounds.left > clip.left
+                && rect.top + bounds.top < clip.bottom
+                && rect.bottom + bounds.top > clip.top
+        };
         for label in labels {
+            if !visible(label.rect) {
+                continue;
+            }
             self.format(label.size, label.bold, label.ellipsis, label.face)?;
         }
         self.target.BindDC(dc, &bounds)?;
@@ -210,6 +221,9 @@ impl Renderer {
         }
         for label in labels {
             let r = label.rect;
+            if !visible(r) {
+                continue;
+            }
             self.color(label.color);
             self.brush.SetOpacity(label.opacity as f32 / 255.);
             self.target.DrawText(

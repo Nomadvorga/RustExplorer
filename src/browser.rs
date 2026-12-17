@@ -1,6 +1,11 @@
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    ops::Deref,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{Result, HSTRING},
+    core::{Interface, Result, HSTRING},
     Win32::{
         Foundation::{HWND, LPARAM, RECT, S_OK, WPARAM},
         System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
@@ -13,6 +18,125 @@ use windows::{
 };
 
 pub const NAVIGATION_CHANGED: u32 = WM_APP + 42;
+
+/// Virtual namespaces still have a Shell host. Filesystem tabs never create
+/// one: their model, selection, navigation and rendering live in `files`.
+pub struct Host {
+    shell: OnceCell<Browser>,
+    parent: HWND,
+    rect: Cell<RECT>,
+    identity: usize,
+}
+
+impl Host {
+    pub unsafe fn new(parent: HWND, rect: RECT) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Ok(Self {
+            shell: OnceCell::new(),
+            parent,
+            rect: Cell::new(rect),
+            identity: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+    pub fn identity(&self) -> usize {
+        self.identity
+    }
+    pub fn initialized(&self) -> bool {
+        self.shell.get().is_some()
+    }
+    pub unsafe fn unload(&mut self) {
+        if let Some(view) = self.shell.take() {
+            view.destroy();
+        }
+    }
+    pub unsafe fn navigate(&self, path: &str) -> Result<()> {
+        if self.shell.get().is_none() {
+            self.shell
+                .set(Browser::new(self.parent, self.rect.get())?)
+                .ok();
+        }
+        self.shell.get().unwrap().navigate(path)
+    }
+    pub unsafe fn resize(&self, rect: RECT) {
+        self.rect.set(rect);
+        if let Some(view) = self.shell.get() {
+            view.resize(rect);
+        }
+    }
+    pub unsafe fn show(&self, visible: bool) {
+        if let Some(view) = self.shell.get() {
+            view.show(visible);
+        }
+    }
+    pub fn navigation(&self) -> Navigation {
+        self.shell
+            .get()
+            .map_or(Navigation::Complete, Browser::navigation)
+    }
+    pub fn has_saved_view(&self) -> bool {
+        self.shell.get().is_some_and(Browser::has_saved_view)
+    }
+    pub unsafe fn current(&self) -> Option<(String, String)> {
+        self.shell.get().and_then(|v| v.current())
+    }
+    pub unsafe fn counts(&self) -> (i32, i32) {
+        self.shell.get().map_or((0, 0), |v| v.counts())
+    }
+    pub unsafe fn zoom(&self, delta: i16) -> Result<()> {
+        if let Some(view) = self.shell.get() {
+            view.zoom(delta)
+        } else {
+            Ok(())
+        }
+    }
+    pub unsafe fn translate(&self, msg: &MSG) -> bool {
+        self.shell.get().is_some_and(|v| v.translate(msg))
+    }
+    pub unsafe fn focus(&self) {
+        if let Some(view) = self.shell.get() {
+            view.focus();
+        }
+    }
+    pub unsafe fn destroy(&self) {
+        if let Some(view) = self.shell.get() {
+            view.destroy();
+        }
+    }
+}
+
+impl Deref for Host {
+    type Target = Browser;
+    fn deref(&self) -> &Browser {
+        self.shell
+            .get()
+            .expect("a filesystem view must use path-based commands")
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    #[test]
+    fn filesystem_host_needs_neither_shell_nor_a_window() {
+        // No COM initialization, parent window or message loop is present.
+        unsafe {
+            let host = Host::new(HWND::default(), RECT::default()).unwrap();
+            let another = Host::new(HWND::default(), RECT::default()).unwrap();
+            assert!(!host.initialized());
+            assert_ne!(host.identity(), another.identity());
+            assert!(host.current().is_none());
+            assert_eq!(host.counts(), (0, 0));
+            host.resize(RECT {
+                right: 100,
+                bottom: 100,
+                ..Default::default()
+            });
+            host.show(true);
+            host.destroy();
+            assert!(!host.initialized());
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Navigation {
@@ -27,16 +151,25 @@ pub enum Navigation {
 struct Events {
     parent: HWND,
     state: Rc<Cell<Navigation>>,
+    location: Rc<RefCell<Option<(Instant, (String, String))>>>,
+    preferences: Rc<RefCell<crate::folder_view::Current>>,
 }
 impl Events_Impl {
     fn finish(&self, state: Navigation) -> Result<()> {
         self.state.set(state);
+        self.location.borrow_mut().take();
         unsafe { PostMessageW(Some(self.parent), NAVIGATION_CHANGED, WPARAM(0), LPARAM(0)) }
     }
 }
 impl IExplorerBrowserEvents_Impl for Events_Impl {
     fn OnNavigationPending(&self, _: *const Common::ITEMIDLIST) -> Result<()> {
+        if let Ok(mut current) = self.preferences.try_borrow_mut() {
+            unsafe {
+                current.leaving();
+            }
+        }
         self.state.set(Navigation::Pending);
+        self.location.borrow_mut().take();
         Ok(())
     }
     fn OnViewCreated(&self, _: windows_core::Ref<'_, IShellView>) -> Result<()> {
@@ -56,6 +189,8 @@ pub struct Browser {
     window: HWND,
     cookie: u32,
     state: Rc<Cell<Navigation>>,
+    location: Rc<RefCell<Option<(Instant, (String, String))>>>,
+    preferences: Rc<RefCell<crate::folder_view::Current>>,
 }
 
 impl Browser {
@@ -74,9 +209,13 @@ impl Browser {
         })?;
         // Let the shell inherit the app theme. Explicit overrides hide selection and header borders.
         let state = Rc::new(Cell::new(Navigation::Complete));
+        let location = Rc::new(RefCell::new(None));
+        let preferences = Rc::new(RefCell::new(crate::folder_view::Current::default()));
         let events: IExplorerBrowserEvents = Events {
             parent,
             state: state.clone(),
+            location: location.clone(),
+            preferences: preferences.clone(),
         }
         .into();
         let cookie = inner.Advise(&events).inspect_err(|_| {
@@ -87,6 +226,8 @@ impl Browser {
             window,
             cookie,
             state,
+            location,
+            preferences,
         })
     }
 
@@ -99,6 +240,8 @@ impl Browser {
     }
 
     pub unsafe fn navigate(&self, path: &str) -> Result<()> {
+        self.preferences.borrow_mut().remember();
+        self.location.borrow_mut().take();
         self.state.set(Navigation::Pending);
         self.browse(path)
             .inspect_err(|_| self.state.set(Navigation::Failed))
@@ -106,6 +249,10 @@ impl Browser {
 
     pub fn navigation(&self) -> Navigation {
         self.state.get()
+    }
+
+    pub fn has_saved_view(&self) -> bool {
+        self.preferences.borrow().restored
     }
 
     unsafe fn browse(&self, path: &str) -> Result<()> {
@@ -124,6 +271,14 @@ impl Browser {
         if self.navigation() == Navigation::Pending {
             return None;
         }
+        // Navigation callbacks invalidate immediately. A short TTL still observes
+        // external renames without repeatedly resolving PIDLs on the idle timer.
+        if let Some((at, location)) = self.location.borrow().as_ref() {
+            if at.elapsed() < Duration::from_secs(2) {
+                self.preferences.borrow_mut().remember();
+                return Some(location.clone());
+            }
+        }
         let view: IFolderView = self.inner.GetCurrentView().ok()?;
         let folder: IPersistFolder2 = view.GetFolder().ok()?;
         let pidl = folder.GetCurFolder().ok()?;
@@ -140,7 +295,12 @@ impl Browser {
         let display = display
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| path.clone());
-        Some((path, display))
+        let result = (path, display);
+        if let Ok(current) = view.cast::<IFolderView2>() {
+            self.preferences.borrow_mut().sync(&result.0, current);
+        }
+        *self.location.borrow_mut() = Some((Instant::now(), result.clone()));
+        Some(result)
     }
 
     pub unsafe fn counts(&self) -> (i32, i32) {
@@ -219,6 +379,7 @@ impl Browser {
     }
 
     pub unsafe fn destroy(&self) {
+        self.preferences.borrow_mut().leaving();
         let _ = self.inner.Unadvise(self.cookie);
         let _ = self.inner.Destroy();
     }

@@ -125,6 +125,20 @@ unsafe fn shell_string(p: PWSTR) -> String {
 }
 
 unsafe fn resource_icon(reference: &str) -> Option<Icon> {
+    thread_local! {
+        static ICONS: std::cell::RefCell<Vec<(String, std::time::Instant, Icon)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(icon) = ICONS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(key, at, _)| key == reference && at.elapsed().as_secs() < 60)
+            .and_then(|(_, _, image)| CopyIcon(image.0).ok())
+            .map(Icon)
+    }) {
+        return Some(icon);
+    }
+    let key = reference.to_owned();
     let mut reference = reference.trim().trim_start_matches('@').to_owned();
     if reference.contains('%') {
         for (key, value) in std::env::vars_os() {
@@ -140,7 +154,20 @@ unsafe fn resource_icon(reference: &str) -> Option<Icon> {
     SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon.0), None, 16)
         .ok()
         .ok()?;
-    (!icon.0.is_invalid()).then_some(icon)
+    if icon.0.is_invalid() {
+        return None;
+    }
+    if let Ok(copy) = CopyIcon(icon.0) {
+        ICONS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.retain(|(old, at, _)| old != &key && at.elapsed().as_secs() < 60);
+            if cache.len() >= 128 {
+                cache.remove(0);
+            }
+            cache.push((key, std::time::Instant::now(), Icon(copy)));
+        });
+    }
+    Some(icon)
 }
 
 unsafe fn association_icon(ext: &str) -> Option<Icon> {
@@ -185,11 +212,23 @@ unsafe fn rar_icon() -> Option<Icon> {
 }
 
 unsafe fn registry_string(key: &str, value: &str) -> Option<String> {
+    registry_value(
+        windows::Win32::System::Registry::HKEY_CLASSES_ROOT,
+        key,
+        value,
+    )
+}
+
+unsafe fn registry_value(
+    root: windows::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<String> {
     use windows::Win32::System::Registry::*;
     let mut buf = [0u16; 4096];
     let mut bytes = std::mem::size_of_val(&buf) as u32;
     RegGetValueW(
-        HKEY_CLASSES_ROOT,
+        root,
         &HSTRING::from(key),
         &HSTRING::from(value),
         RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -243,6 +282,7 @@ unsafe fn registry_keys(path: &str) -> Vec<String> {
     result
 }
 
+#[derive(Clone)]
 struct RegisteredCommand {
     item_type: String,
     verb: String,
@@ -251,19 +291,60 @@ struct RegisteredCommand {
 
 // Read the current user's installed declarations, not guessed product CLSIDs or
 // executable command lines. Cache metadata only; COM objects stay on this STA.
-unsafe fn registered_commands() -> &'static [RegisteredCommand] {
-    static COMMANDS: std::sync::OnceLock<Vec<RegisteredCommand>> = std::sync::OnceLock::new();
-    COMMANDS.get_or_init(|| {
-        let mut commands = Vec::new();
-        for item_type in ["Directory", "Folder", "AllFilesystemObjects", "*"] {
-            let root = format!(r"{item_type}\shell");
+unsafe fn registered_commands(types: &[String]) -> Vec<RegisteredCommand> {
+    // Only declaration metadata is cached. Selection, command state and COM
+    // objects are always resolved again on the menu's STA.
+    thread_local! {
+        static PACKAGES: std::cell::RefCell<Option<(std::time::Instant, Vec<RegisteredCommand>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut declared = Vec::new();
+    // Windows owns these command identities and their current implementations.
+    // Resolve the registered handler rather than embedding OS/product CLSIDs.
+    for name in [
+        "Windows.SendToMyPhone",
+        "Windows.ModernShare",
+        "Windows.CompressTo",
+    ] {
+        if let Some(cls) = registry_value(
+            windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            &format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\CommandStore\shell\{name}"
+            ),
+            "ExplorerCommandHandler",
+        )
+        .and_then(|s| GUID::try_from(s.trim_matches(['{', '}'])).ok())
+        {
+            declared.push(RegisteredCommand {
+                item_type: "*".into(),
+                verb: name.into(),
+                cls,
+            });
+        }
+    }
+    for item_type in types {
+        for root in [
+            format!(r"{item_type}\shell"),
+            format!(r"SystemFileAssociations\{item_type}\shell"),
+        ] {
             for verb in registry_keys(&root) {
-                if let Some(cls) = registry_string(&format!(r"{root}\{verb}"), "ExplorerCommandHandler")
-                    .and_then(|s| GUID::try_from(s.trim_matches(['{', '}'])).ok()) {
-                    commands.push(RegisteredCommand { item_type: item_type.into(), verb, cls });
+                if let Some(cls) =
+                    registry_string(&format!(r"{root}\{verb}"), "ExplorerCommandHandler")
+                        .and_then(|s| GUID::try_from(s.trim_matches(['{', '}'])).ok())
+                {
+                    declared.push(RegisteredCommand {
+                        item_type: item_type.clone(),
+                        verb,
+                        cls,
+                    });
                 }
             }
         }
+    }
+    let packages = PACKAGES.with(|cache| {
+        if let Some((at, entries)) = cache.borrow().as_ref() {
+            if at.elapsed().as_secs() < 60 { return entries.clone(); }
+        }
+        let mut commands = Vec::new();
         let repository = r"Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Packages";
         for package in registry_keys(r"PackagedCom\Package") {
             let Some(root) = registry_string(&format!(r"{repository}\{package}"), "Path") else {
@@ -287,21 +368,88 @@ unsafe fn registered_commands() -> &'static [RegisteredCommand] {
                 }
             }
         }
+        *cache.borrow_mut() = Some((std::time::Instant::now(), commands.clone()));
         commands
-    })
+    });
+    declared.extend(packages.into_iter().filter(|entry| {
+        types
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(&entry.item_type))
+    }));
+    declared
+}
+
+unsafe fn selection_types(items: &IShellItemArray, folder: bool) -> Vec<String> {
+    let mut types = vec!["AllFilesystemObjects".into()];
+    if folder {
+        types.extend(["Folder".into(), "Directory".into()]);
+        return types;
+    }
+    types.push("*".into());
+    let mut common: Option<Vec<String>> = None;
+    for index in 0..items.GetCount().unwrap_or(0) {
+        let mut item_types = Vec::new();
+        if let Ok(path) = items
+            .GetItemAt(index)
+            .and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
+        {
+            let path = shell_string(path);
+            if let Some(ext) = std::path::Path::new(&path)
+                .extension()
+                .and_then(|s| s.to_str())
+            {
+                let ext = format!(".{}", ext.to_lowercase());
+                for value in [
+                    registry_string(&ext, ""),
+                    registry_string(&ext, "PerceivedType"),
+                ] {
+                    if let Some(value) = value {
+                        item_types.push(value);
+                    }
+                }
+                let mut value = [0u16; 1024];
+                let mut length = value.len() as u32;
+                if AssocQueryStringW(
+                    ASSOCF_NONE,
+                    ASSOCSTR_PROGID,
+                    &HSTRING::from(&ext),
+                    PCWSTR::null(),
+                    Some(PWSTR(value.as_mut_ptr())),
+                    &mut length,
+                )
+                .is_ok()
+                {
+                    if let Ok(prog) = PCWSTR(value.as_ptr()).to_string() {
+                        item_types.push(prog);
+                    }
+                }
+                item_types.push(ext);
+            }
+        }
+        if let Some(common) = &mut common {
+            common.retain(|kind| item_types.iter().any(|s| s.eq_ignore_ascii_case(kind)));
+        } else {
+            common = Some(item_types);
+        }
+    }
+    types.extend(common.unwrap_or_default());
+    types
 }
 
 unsafe fn explorer_row(
     cmd: &IExplorerCommand,
     items: &IShellItemArray,
-    view: &IShellView,
+    view: Option<&IShellView>,
     commands: &mut Vec<IExplorerCommand>,
     depth: usize,
 ) -> Option<Row> {
     if depth >= 4 {
         return None;
     }
-    if let Ok(site) = cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>() {
+    if let (Some(view), Ok(site)) = (
+        view,
+        cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>(),
+    ) {
         let _ = site.SetSite(view);
     }
     if !cmd.GetState(items, false).is_ok_and(|state| state & 3 == 0) {
@@ -390,11 +538,6 @@ fn promote(
                     (2, "Отправить на мой телефон", "\u{e8ea}", "")
                 }
                 "поделиться" | "share" if !sub => (103, "Поделиться", "\u{e72d}", ""),
-                "поделиться с" | "share with" | "give access to" | "предоставить доступ к"
-                    if sub =>
-                {
-                    (3, "Поделиться с", "\u{e72d}", "")
-                }
                 "расположение файла" | "open file location" | "открыть расположение файла" => {
                     (4, "Расположение файла", "\u{e838}", "")
                 }
@@ -429,6 +572,13 @@ fn promote(
                 _ if label.contains("блокнот") || label.contains("notepad") => {
                     (23, "", "\u{e70f}", "")
                 }
+                "сделать фоном рабочего стола" | "set as desktop background" => {
+                    (4, "", "\u{e91b}", "")
+                }
+                "повернуть вправо" | "rotate right" => (4, "", "\u{e7ad}", ""),
+                "повернуть влево" | "rotate left" => (4, "", "\u{e7ad}", ""),
+                // Other classic handlers remain in the original live menu behind
+                // More. Do not eagerly initialize Send To and unrelated cascades.
                 _ => return None,
             },
         }
@@ -628,22 +778,198 @@ unsafe fn run(
     dark: bool,
     search: bool,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
+    crate::diagnostics::trace("Context: begin");
     let view: IShellView = browser.GetCurrentView()?;
     let cm: IContextMenu = view.GetItemObject(if selection {
         SVGIO_SELECTION
     } else {
         SVGIO_BACKGROUND
     })?;
-    let menu = Menu(CreatePopupMenu()?);
-    let flags = if selection {
-        CMF_CANRENAME | CMF_EXTENDEDVERBS
-    } else {
-        CMF_NORMAL
-    };
     let selected = if selection {
         view.cast::<IFolderView2>()?.GetSelection(false).ok()
     } else {
         None
+    };
+    run_context(
+        owner,
+        Some(browser),
+        Some(&view),
+        cm,
+        selected,
+        screen,
+        selection,
+        dark,
+        search,
+        started,
+    )
+}
+
+/// The only Shell objects a filesystem tab needs are temporary command objects
+/// for an explicit user operation. No IExplorerBrowser or Shell list is created.
+pub(crate) unsafe fn path_context(
+    owner: HWND,
+    root: &std::path::Path,
+    paths: &[std::path::PathBuf],
+) -> Result<(IContextMenu, Option<IShellItemArray>)> {
+    if paths.is_empty() {
+        let item: IShellItem =
+            SHCreateItemFromParsingName(&HSTRING::from(root.to_string_lossy().as_ref()), None)?;
+        let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject)?;
+        return Ok((folder.CreateViewObject(owner)?, None));
+    }
+    struct Ids(Vec<*mut Common::ITEMIDLIST>);
+    impl Drop for Ids {
+        fn drop(&mut self) {
+            unsafe {
+                for id in &self.0 {
+                    windows::Win32::System::Com::CoTaskMemFree(Some((*id).cast()));
+                }
+            }
+        }
+    }
+    let mut ids = Ids(Vec::with_capacity(paths.len()));
+    for path in paths {
+        let mut id = std::ptr::null_mut();
+        SHParseDisplayName(
+            &HSTRING::from(path.to_string_lossy().as_ref()),
+            None,
+            &mut id,
+            0,
+            None,
+        )?;
+        ids.0.push(id);
+    }
+    let pointers: Vec<_> = ids
+        .0
+        .iter()
+        .map(|p| *p as *const Common::ITEMIDLIST)
+        .collect();
+    let items = SHCreateShellItemArrayFromIDLists(&pointers)?;
+    let siblings = paths.iter().all(|path| path.parent() == paths[0].parent());
+    let parent: IShellFolder = if siblings {
+        SHBindToParent(pointers[0], None)?
+    } else {
+        SHGetDesktopFolder()?
+    };
+    let children: Vec<_> = if siblings {
+        pointers
+            .iter()
+            .map(|id| ILFindLastID(*id).cast_const())
+            .collect()
+    } else {
+        pointers
+    };
+    let cm = if paths.len() == 1 {
+        parent.GetUIObjectOf::<IContextMenu>(owner, &children, None)?
+    } else {
+        selection_context(owner, parent, &children, &items)?
+    };
+    Ok((cm, Some(items)))
+}
+
+unsafe fn selection_context(
+    owner: HWND,
+    parent: IShellFolder,
+    children: &[*const Common::ITEMIDLIST],
+    items: &IShellItemArray,
+) -> Result<IContextMenu> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::{System::Registry::*, System::SystemServices::SFGAO_FOLDER};
+    struct Keys(Vec<HKEY>);
+    impl Drop for Keys {
+        fn drop(&mut self) {
+            for key in &self.0 {
+                unsafe {
+                    let _ = RegCloseKey(*key);
+                }
+            }
+        }
+    }
+    let folder = items
+        .GetAttributes(SIATTRIBFLAGS_AND, SFGAO_FOLDER)
+        .is_ok_and(|attrs| attrs.contains(SFGAO_FOLDER));
+    let mut keys = Keys(Vec::new());
+    // The item-array association handler describes only its first item. Supply
+    // the shared association keys explicitly so every selected type participates
+    // in loading legacy handlers, just as it does for IExplorerCommand below.
+    // SHCreateDefaultContextMenu supports at most sixteen keys.
+    for kind in selection_types(items, folder) {
+        for path in [kind.clone(), format!(r"SystemFileAssociations\{kind}")] {
+            if keys.0.len() == 16 {
+                break;
+            }
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CLASSES_ROOT,
+                &HSTRING::from(path),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+            .is_ok()
+            {
+                keys.0.push(key);
+            }
+        }
+    }
+    let mut ids: Vec<_> = children.iter().map(|id| id.cast_mut()).collect();
+    let mut definition = DEFCONTEXTMENU {
+        hwnd: owner,
+        psf: ManuallyDrop::new(Some(parent)),
+        cidl: ids.len() as u32,
+        apidl: ids.as_mut_ptr(),
+        cKeys: keys.0.len() as u32,
+        aKeys: keys.0.as_ptr(),
+        ..Default::default()
+    };
+    let result = SHCreateDefaultContextMenu(&definition);
+    ManuallyDrop::drop(&mut definition.psf);
+    result
+}
+
+pub(crate) unsafe fn show_paths(
+    owner: HWND,
+    root: &std::path::Path,
+    paths: &[std::path::PathBuf],
+    screen: POINT,
+    dark: bool,
+    search: bool,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    crate::diagnostics::trace("Context: begin paths");
+    let (cm, items) = path_context(owner, root, paths)?;
+    run_context(
+        owner,
+        None,
+        None,
+        cm,
+        items,
+        screen,
+        !paths.is_empty(),
+        dark,
+        search,
+        started,
+    )
+}
+
+unsafe fn run_context(
+    owner: HWND,
+    browser: Option<&IExplorerBrowser>,
+    view: Option<&IShellView>,
+    cm: IContextMenu,
+    selected: Option<IShellItemArray>,
+    screen: POINT,
+    selection: bool,
+    dark: bool,
+    search: bool,
+    started: std::time::Instant,
+) -> Result<()> {
+    let menu = Menu(CreatePopupMenu()?);
+    let flags = if selection {
+        CMF_CANRENAME | CMF_ITEMMENU
+    } else {
+        CMF_NORMAL
     };
     use windows::Win32::System::SystemServices::*;
     let folder = selected.as_ref().is_some_and(|items| {
@@ -651,25 +977,6 @@ unsafe fn run(
             .GetAttributes(SIATTRIBFLAGS_AND, SFGAO_FOLDER)
             .is_ok_and(|attrs| attrs.contains(SFGAO_FOLDER))
     });
-    let deferred = selected
-        .as_ref()
-        .filter(|items| items.GetCount().ok() == Some(1))
-        .and_then(|items| {
-            items
-                .GetAttributes(
-                    SIATTRIBFLAGS_AND,
-                    SFGAO_FILESYSTEM
-                        | SFGAO_FOLDER
-                        | SFGAO_LINK
-                        | SFGAO_CANRENAME
-                        | SFGAO_CANDELETE
-                        | SFGAO_CANCOPY
-                        | SFGAO_CANMOVE
-                        | SFGAO_HASPROPSHEET,
-                )
-                .ok()
-        })
-        .filter(|f| f.contains(SFGAO_FILESYSTEM) && f.0 & (SFGAO_FOLDER | SFGAO_LINK).0 == 0);
     let query = || -> Result<Vec<_>> {
         cm.QueryContextMenu(menu.0, 0, FIRST, LAST, flags).ok()?;
         let mut entries = Vec::new();
@@ -726,35 +1033,13 @@ unsafe fn run(
         }
         Ok(entries)
     };
-    // Resolve a standard file action against the captured Shell menu only on use.
-    let mut entries = if let Some(attrs) = deferred {
-        let mut entries = Vec::new();
-        for (verb, title, sub, required) in [
-            ("open", "", false, SFGAO_FILESYSTEM),
-            ("openwith", "", true, SFGAO_FILESYSTEM),
-            ("", "share with", true, SFGAO_FILESYSTEM),
-            ("", "add to favorites", false, SFGAO_FILESYSTEM),
-            ("copyaspath", "", false, SFGAO_FILESYSTEM),
-            ("properties", "", false, SFGAO_HASPROPSHEET),
-            ("cut", "", false, SFGAO_CANMOVE),
-            ("copy", "", false, SFGAO_CANCOPY),
-            ("rename", "", false, SFGAO_CANRENAME),
-            ("share", "", false, SFGAO_FILESYSTEM),
-            ("delete", "", false, SFGAO_CANDELETE),
-        ] {
-            if !attrs.contains(required) {
-                continue;
-            }
-            if let Some((rank, caption, icon, hint)) =
-                promote(true, search, false, verb, title, sub)
-            {
-                entries.push((rank, row(&format!("shell{rank}"), caption, icon, hint, sub)));
-            }
-        }
-        entries
-    } else {
-        query()?
-    };
+    // Resolve this selection against the live Shell menu once per invocation.
+    let mut entries = query()?;
+    crate::diagnostics::trace(format!(
+        "Context: Shell menu {} rows in {:?}",
+        entries.len(),
+        started.elapsed()
+    ));
     // These are real RustExplorer operations. The stock verbs can be omitted by
     // the embedded Shell view because they are marked OnlyInBrowserWindow.
     if folder
@@ -788,7 +1073,7 @@ unsafe fn run(
     }
     let mut extensions = Vec::new();
     if let Some(items) = &selected {
-        use windows::{core::GUID, Win32::System::Com::*};
+        use windows::Win32::System::Com::*;
         if let Some((_, open)) = entries.iter_mut().find(|(rank, _)| *rank == 0) {
             if let Ok(p) = items
                 .GetItemAt(0)
@@ -812,96 +1097,11 @@ unsafe fn run(
                 };
             }
         }
-        for (rank, cls, title, glyph) in [
-            (
-                2,
-                GUID::from_u128(0x2f788d0f_1317_441b_86d2_4725301bd49d),
-                "Отправить на мой телефон",
-                "\u{e8ea}",
-            ),
-            (
-                6,
-                GUID::from_u128(0x7ae6900f_6eb0_44a2_9ca1_db2f7ef352af),
-                "Сжать до...",
-                "\u{f012}",
-            ),
-            (
-                21,
-                GUID::from_u128(0xb41db860_64e4_11d2_9906_e49fadc173ca),
-                "WinRAR",
-                "\u{f012}",
-            ),
-            (
-                23,
-                GUID::from_u128(0xca6cc9f1_867a_481e_951e_a28c5e4f01ea),
-                "Изменить в Блокноте",
-                "\u{e70f}",
-            ),
-        ] {
-            if entries
-                .iter()
-                .any(|(k, r)| r.title == title || (*k == rank && rank < 10))
-            {
-                continue;
-            }
-            let Ok(cmd) = CoCreateInstance::<_, IExplorerCommand>(&cls, None, CLSCTX_ALL) else {
-                continue;
-            };
-            if cmd.GetState(items, false).is_ok_and(|v| v & 3 != 0) {
-                continue;
-            }
-            let id = format!("ext{}", extensions.len());
-            let mut entry = row(&id, title, glyph, "", matches!(rank, 6 | 21));
-            entry.image=command_icon(&cmd,items).or_else(||match rank {
-                21=>rar_icon(),
-                23=>Some(small_icon("::{4234d49b-0245-4df3-b780-3893943456e1}\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")),
-                _=>None,
-            }).unwrap_or_default();
-            if rank == 21 {
-                if let Ok(children) = cmd.EnumSubCommands() {
-                    loop {
-                        let mut slot = [None];
-                        if children.Next(&mut slot, None).is_err() {
-                            break;
-                        }
-                        let Some(child) = slot[0].take() else { break };
-                        if child.GetState(items, false).is_ok_and(|v| v & 3 != 0) {
-                            continue;
-                        }
-                        let Ok(label) = child.GetTitle(items) else {
-                            continue;
-                        };
-                        let text = shell_string(label).replace('&', "");
-                        if text.is_empty() {
-                            continue;
-                        }
-                        let mut option = row(
-                            &format!("ext{}", extensions.len() + 1),
-                            &text,
-                            "",
-                            "",
-                            false,
-                        );
-                        option.image = command_icon(&child, items)
-                            .or_else(|| CopyIcon(entry.image.0).ok().map(Icon))
-                            .unwrap_or_default();
-                        entry.children.push(option);
-                        extensions.push(child);
-                    }
-                }
-            }
-            entries.push((rank, entry));
-            extensions.insert(id[3..].parse().unwrap(), cmd);
-        }
         let mut seen = Vec::new();
-        for registered in registered_commands() {
-            let applies = match registered.item_type.as_str() {
-                "Directory" | "Folder" => folder,
-                "AllFilesystemObjects" => true,
-                "*" => !folder,
-                _ => false,
-            };
-            if !applies || seen.contains(&registered.cls) {
+        let types = selection_types(items, folder);
+        crate::diagnostics::trace(format!("Context: associations {types:?}"));
+        for registered in registered_commands(&types) {
+            if seen.contains(&registered.cls) {
                 continue;
             }
             let Ok(cmd) =
@@ -909,9 +1109,13 @@ unsafe fn run(
             else {
                 continue;
             };
-            let Some(entry) = explorer_row(&cmd, items, &view, &mut extensions, 0) else {
+            if let Ok(initializer) = cmd.cast::<IInitializeCommand>() {
+                let _ = initializer.Initialize(&HSTRING::from(&registered.verb), None);
+            }
+            let Some(entry) = explorer_row(&cmd, items, view, &mut extensions, 0) else {
                 continue;
             };
+            crate::diagnostics::trace(format!("Context: installed command {}", entry.title));
             seen.push(registered.cls);
             // Keep populated legacy cascades (notably WinRAR), but prefer a live
             // packaged command over a stale classic executable registration.
@@ -922,13 +1126,24 @@ unsafe fn run(
                 continue;
             }
             entries.retain(|(_, r)| !r.title.eq_ignore_ascii_case(&entry.title));
-            let rank = if registered.verb.eq_ignore_ascii_case("OpenTerminalHere") {
+            let mut entry = entry;
+            let rank = if registered.verb == "Windows.SendToMyPhone" {
+                2
+            } else if registered.verb == "Windows.ModernShare" {
+                entry.title = "Поделиться".into();
+                103
+            } else if registered.verb == "Windows.CompressTo" {
+                6
+            } else if registered.verb.eq_ignore_ascii_case("OpenTerminalHere") {
                 22
             } else if entry.title.eq_ignore_ascii_case("WinRAR") {
                 21
             } else {
                 20
             };
+            if rank == 103 {
+                entries.retain(|(old, _)| *old != rank);
+            }
             entries.push((rank, entry));
         }
         if search && !entries.iter().any(|(k, _)| *k == 4) {
@@ -970,9 +1185,23 @@ unsafe fn run(
         "",
         false,
     ));
+    for row in &rows {
+        crate::diagnostics::trace(format!(
+            "Context row: {} | {} | {}",
+            row.id,
+            row.title,
+            row.children
+                .iter()
+                .map(|r| r.title.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    crate::diagnostics::trace(format!("Context: ready in {:?}", started.elapsed()));
     let Some(choice) = popup::show(owner, screen, &rows, &bottom, dark) else {
         return Ok(());
     };
+    crate::diagnostics::trace(format!("Context: choice {choice}"));
     if let Some(id) = choice
         .strip_prefix("native")
         .and_then(|s| s.parse::<u32>().ok())
@@ -999,6 +1228,14 @@ unsafe fn run(
         }
         if choice == "locate" {
             let item = items.GetItemAt(0)?;
+            if browser.is_none() {
+                if let Some(path) = crate::location::name(&item, SIGDN_FILESYSPATH) {
+                    if let Some(parent) = std::path::Path::new(&path).parent() {
+                        crate::with(|a| a.go(parent.to_string_lossy().into_owned(), 0));
+                        return Ok(());
+                    }
+                }
+            }
             let p = SHGetIDListFromObject(&item)?;
             let result = SHOpenFolderAndSelectItems(p, None, 0);
             windows::Win32::System::Com::CoTaskMemFree(Some(p.cast()));
@@ -1009,73 +1246,11 @@ unsafe fn run(
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|i| extensions.get(i))
         {
-            if let Ok(site) = cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>() {
-                let _ = site.SetSite(&view);
-            }
-            if rows
-                .iter()
-                .any(|r| r.id == choice && r.title == "Сжать до...")
-            {
-                use windows::{core::GUID, Win32::System::Com::*};
-                let mut options = Vec::new();
-                let mut actions = Vec::new();
-                for (cls, title) in [
-                    (0x9c07355e_c50a_45d2_b4a3_0a8235f8047f, "ZIP"),
-                    (0x21def7e5_832f_44d1_9109_e1161753b062, "7z"),
-                    (0x3da1a190_b430_49f5_86bf_765d29f7b9f0, "TAR"),
-                    (
-                        0x812ee37b_5065_4c14_b0d1_a2266454b0c1,
-                        "Дополнительные параметры",
-                    ),
-                ] {
-                    let Ok(action) = CoCreateInstance::<_, IExplorerCommand>(
-                        &GUID::from_u128(cls),
-                        None,
-                        CLSCTX_ALL,
-                    ) else {
-                        continue;
-                    };
-                    if action.GetState(items, false).is_ok_and(|v| v & 3 != 0) {
-                        continue;
-                    }
-                    let name = action
-                        .GetTitle(items)
-                        .ok()
-                        .and_then(|p| {
-                            let text = p.to_string().ok();
-                            CoTaskMemFree(Some(p.0.cast()));
-                            text
-                        })
-                        .unwrap_or_else(|| title.into());
-                    options.push(row(
-                        &actions.len().to_string(),
-                        &name.replace('&', ""),
-                        "\u{f012}",
-                        "",
-                        false,
-                    ));
-                    actions.push((title, action));
-                }
-                if !options.is_empty() {
-                    if let Some((title, action)) = popup::show(owner, screen, &options, &[], dark)
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| actions.get(i))
-                    {
-                        match *title {
-                            "ZIP" => return compress(items, "zip", "zip"),
-                            "7z" => return compress(items, "7z", "7zip"),
-                            "TAR" => return compress(items, "tar", "pax"),
-                            _ => {}
-                        }
-                        if let Ok(site) =
-                            action.cast::<windows::Win32::System::Ole::IObjectWithSite>()
-                        {
-                            let _ = site.SetSite(&view);
-                        }
-                        return action.Invoke(items, None);
-                    }
-                    return Ok(());
-                }
+            if let (Some(view), Ok(site)) = (
+                view,
+                cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>(),
+            ) {
+                let _ = site.SetSite(view);
             }
             if let Ok(children) = cmd.EnumSubCommands() {
                 let mut commands = Vec::new();
@@ -1113,23 +1288,14 @@ unsafe fn run(
             return cmd.Invoke(items, None);
         }
     }
-    let choice = if deferred.is_some() {
-        let rank = choice
-            .strip_prefix("shell")
-            .and_then(|s| s.parse::<u8>().ok());
-        if rank == Some(102) {
-            return crate::commands::rename(owner, &view.cast::<IFolderView2>()?);
-        }
-        let full = query()?;
-        full.into_iter()
-            .find(|(k, _)| Some(*k) == rank)
-            .map(|(_, r)| r.id)
-            .unwrap_or_else(|| "more".into())
-    } else {
-        choice
-    };
     let id = match choice.as_str() {
-        "view" | "sort" => return crate::commands::run(owner, browser, &choice, screen),
+        "view" | "sort" => {
+            return if let Some(browser) = browser {
+                crate::commands::run(owner, browser, &choice, screen)
+            } else {
+                crate::files::command(owner, &choice, screen)
+            }
+        }
         "more" => track(owner, screen, &cm, menu.0, 0),
         _ => {
             let Ok(pos) = choice.parse() else {
@@ -1159,12 +1325,17 @@ unsafe fn run(
                 .iter()
                 .any(|r| r.id == choice && r.title == "Переим."))
     {
-        return crate::commands::rename(owner, &view.cast::<IFolderView2>()?);
+        return if let Some(view) = view {
+            crate::commands::rename(owner, &view.cast::<IFolderView2>()?)
+        } else {
+            crate::files::command(owner, "rename", screen)
+        };
     }
     invoke_id(owner, screen, &cm, id)
 }
 
 unsafe fn invoke_id(owner: HWND, screen: POINT, cm: &IContextMenu, id: u32) -> Result<()> {
+    crate::diagnostics::trace(format!("Context: invoke {} ({id})", verb(cm, id)));
     let offset = (id - FIRST) as usize;
     let invoke = CMINVOKECOMMANDINFOEX {
         cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,

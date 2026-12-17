@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Состояния Проводника — эталоны RustExplorer</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #151719; color: #e9ecef; font: 14px/1.5 system-ui, sans-serif }
+  header { position: sticky; top: 0; z-index: 1; padding: 20px 28px; background: #202326; border-bottom: 1px solid #40464b }
+  h1 { font-size: 21px; margin: 0 0 6px }
+  p { margin: 0 0 14px; color: #b8c1c9 }
+  .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: center }
+  input, select, button { font: inherit; color: inherit; background: #151719; border: 1px solid #69747b; border-radius: 5px; padding: 7px 10px }
+  input { min-width: 270px }
+  #grid { padding: 24px 28px; display: grid; grid-template-columns: repeat(auto-fill,minmax(300px,1fr)); gap: 22px }
+  figure { margin: 0; border: 1px solid #40464b; background: #202326 }
+  figure a { display: block; height: 210px; background: #0c0d0e }
+  img { width: 100%; height: 100%; object-fit: contain }
+  figcaption { padding: 12px 14px }
+  strong { display: block; color: #fff }
+  small { color: #b8c1c9; overflow-wrap: anywhere }
+  footer { padding: 0 28px 28px }
+  button { cursor: pointer }
+  .count { margin-left: auto }
+</style>
+<header>
+  <h1>Эталоны компонентов Проводника</h1>
+  <p>Новые снимки установленного Проводника Windows. Откройте изображение для просмотра в исходном размере. Действия, размеры окна и SHA256 записаны в index.csv.</p>
+  <div class="filters">
+    <input id="search" type="search" aria-label="Поиск состояния" placeholder="Кнопка, меню, сочетание клавиш…">
+    <select id="category" aria-label="Компонент"><option value="">Все компоненты</option></select>
+    <select id="size" aria-label="Размер окна"><option value="">Все размеры</option></select>
+    <span id="count" class="count"></span>
+  </div>
+</header>
+<main id="grid"></main>
+<footer><button id="more">Показать ещё</button></footer>
+<script src="frames.js"></script>
+<script>
+  const grid = document.querySelector('#grid');
+  const search = document.querySelector('#search');
+  const category = document.querySelector('#category');
+  const size = document.querySelector('#size');
+  const count = document.querySelector('#count');
+  const more = document.querySelector('#more');
+  let filtered = [], shown = 0;
+  for (const label of [...new Set(frames.map(f => f.Category))].sort()) category.add(new Option(label,label));
+  for (const label of [...new Set(frames.map(f => `${f.Width}×${f.Height}`))]) size.add(new Option(label,label));
+  function append() {
+    for (const f of filtered.slice(shown, shown + 60)) {
+      const figure = document.createElement('figure');
+      const link = document.createElement('a');
+      link.href = f.File; link.target = '_blank'; link.rel = 'noopener';
+      const image = document.createElement('img');
+      image.src = f.File; image.alt = `${f.Category}: ${f.State}`; image.loading = 'lazy';
+      link.append(image);
+      const caption = document.createElement('figcaption');
+      const title = document.createElement('strong'); title.textContent = `${f.Number}. ${f.Category} / ${f.State}`;
+      const details = document.createElement('small'); details.textContent = `${f.Width}×${f.Height} · ${f.Action}`;
+      caption.append(title, details); figure.append(link, caption); grid.append(figure);
+    }
+    shown = Math.min(filtered.length, shown + 60);
+    count.textContent = `${shown} из ${filtered.length} · всего ${frames.length}`;
+    more.hidden = shown === filtered.length;
+  }
+  function filter() {
+    const query = search.value.trim().toLocaleLowerCase();
+    filtered = frames.filter(f => (!category.value || category.value === f.Category)
+      && (!size.value || size.value === `${f.Width}×${f.Height}`)
+      && (!query || `${f.State} ${f.Action} ${f.Category}`.toLocaleLowerCase().includes(query)));
+    grid.replaceChildren(); shown = 0; append();
+  }
+  search.addEventListener('input', filter); category.addEventListener('change', filter); size.addEventListener('change', filter);
+  more.addEventListener('click', append); filter();
+</script>
+</html>

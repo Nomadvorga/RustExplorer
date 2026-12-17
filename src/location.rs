@@ -110,6 +110,9 @@ pub fn resolve(input: &str, current: &str) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .into_owned();
+        // The filesystem worker validates and enumerates this path. Creating a
+        // Shell item here would put network/property-handler work on the UI.
+        return Ok(path);
     }
     item(&path)
         .and_then(|i| name(&i, SIGDN_DESKTOPABSOLUTEPARSING))
@@ -190,6 +193,9 @@ pub fn parent(path: &str) -> Option<String> {
     }
     if let Some(p) = Path::new(path).parent().filter(|p| p.is_absolute()) {
         return Some(p.to_string_lossy().into_owned());
+    }
+    if Path::new(path).is_absolute() {
+        return Some(crate::PC.into());
     }
     let folder = unsafe { item(path)?.GetParent().ok()? };
     name(&folder, SIGDN_DESKTOPABSOLUTEPARSING).filter(|s| !s.eq_ignore_ascii_case(path))

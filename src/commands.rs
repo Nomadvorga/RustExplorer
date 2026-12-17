@@ -1,6 +1,6 @@
 use crate::popup::{self, Row, Style};
 use windows::{
-    core::{s, w, Error, Interface, Result, PCSTR},
+    core::{s, w, Error, Interface, Result, PCSTR, PSTR},
     Win32::{
         Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, POINT, PROPERTYKEY},
         Graphics::Gdi::ScreenToClient,
@@ -60,9 +60,9 @@ unsafe fn is_home(view: &IFolderView2) -> Result<bool> {
     )
 }
 
-/// Home supplies a visible name editor over the painted item.
+/// Custom views supply a visible name editor over the painted item.
 pub(crate) unsafe fn rename(parent: HWND, view: &IFolderView2) -> Result<()> {
-    if !is_home(view)? {
+    if !is_home(view)? && crate::with(|a| a.h == parent && a.on_gallery()) != Some(true) {
         return view.DoRename();
     }
     crate::home::rename(parent, view)
@@ -88,7 +88,7 @@ unsafe fn invoke(
     action: &str,
     verb: PCSTR,
 ) -> Result<()> {
-    let context: IContextMenu = if action == "paste" {
+    let context: IContextMenu = if matches!(action, "paste" | "undo") {
         shell.GetItemObject(SVGIO_BACKGROUND)?
     } else if view.ItemCount(SVGIO_SELECTION)? > 0 {
         shell.GetItemObject(SVGIO_SELECTION)?
@@ -104,6 +104,15 @@ unsafe fn invoke(
         CMF_NORMAL
     };
     context.QueryContextMenu(menu.0, 0, 1, 0x7fff, flags).ok()?;
+    // The background Shell menu exposes Undo by command ID. Invoking its
+    // display verb as a string can fall through to ShellExecute instead.
+    let verb = if action == "undo" {
+        let id =
+            menu_verb(&context, menu.0, "undo").ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
+        PCSTR((id - 1) as usize as *const u8)
+    } else {
+        verb
+    };
     let mut command = CMINVOKECOMMANDINFO {
         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
         hwnd: parent,
@@ -278,7 +287,50 @@ unsafe fn view_rows(view: &IFolderView2) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-unsafe fn more_rows(view: &IFolderView2) -> Result<Vec<Row>> {
+unsafe fn menu_verb(context: &IContextMenu, menu: HMENU, expected: &str) -> Option<u32> {
+    for position in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
+        let id = GetMenuItemID(menu, position as i32);
+        if !(1..=0x7fff).contains(&id) {
+            continue;
+        }
+        let mut verb = [0u16; 260];
+        if context
+            .GetCommandString(
+                (id - 1) as usize,
+                GCS_VERBW,
+                None,
+                PSTR(verb.as_mut_ptr().cast()),
+                verb.len() as u32,
+            )
+            .is_err()
+            || String::from_utf16_lossy(verb.split(|v| *v == 0).next().unwrap_or_default())
+                != expected
+            || GetMenuState(menu, position, MF_BYPOSITION) & MFS_DISABLED.0 != 0
+        {
+            continue;
+        }
+        return Some(id);
+    }
+    None
+}
+
+unsafe fn undo_row(shell: &IShellView) -> Option<Row> {
+    let context: IContextMenu = shell.GetItemObject(SVGIO_BACKGROUND).ok()?;
+    let menu = Menu(CreatePopupMenu().ok()?);
+    context
+        .QueryContextMenu(menu.0, 0, 1, 0x7fff, CMF_NORMAL)
+        .ok()
+        .ok()?;
+    menu_verb(&context, menu.0, "undo")?;
+    // Explorer uses a short label here; the classic Shell menu can include
+    // the whole operation name, which collides with the keyboard hint.
+    Some(Row {
+        hint: "Ctrl+Z".into(),
+        ..entry("undo", "Отменить", "\u{e7a7}")
+    })
+}
+
+unsafe fn more_rows(shell: &IShellView, view: &IFolderView2) -> Result<Vec<Row>> {
     let home = is_home(view)?;
     let (compact, pinned) =
         crate::with(|a| (a.width < 864, a.side.is_pinned(&a.tab().path))).unwrap_or_default();
@@ -291,6 +343,11 @@ unsafe fn more_rows(view: &IFolderView2) -> Result<Vec<Row>> {
     }
     if home && crate::with(|a| !a.hits.iter().any(|(_, id)| id == "filter")).unwrap_or(false) {
         rows.push(entry("filter", "Фильтр", "\u{e71c}"));
+    }
+    if !home {
+        if let Some(undo) = undo_row(shell) {
+            rows.push(undo);
+        }
     }
     if view.ItemCount(SVGIO_SELECTION)? > 0 {
         rows.push(entry("zip", "Сжать в ZIP-файл", "\u{f012}"));
@@ -345,7 +402,7 @@ pub unsafe fn run(
         let (style, rows) = match action {
             "sort" => return sort_menu(parent, &view, point, dark),
             "view" => (Style::View, view_rows(&view)?),
-            "more" => (Style::More, more_rows(&view)?),
+            "more" => (Style::More, more_rows(&shell, &view)?),
             _ => {
                 if crate::context::new_menu(parent, &shell, point, dark)? {
                     return Ok(());
@@ -408,7 +465,9 @@ pub unsafe fn run(
                 return Ok(());
             }
             if action == "deselect" {
-                return view.SelectItem(-1, SVSI_DESELECTOTHERS.0 as u32);
+                view.SelectItem(-1, SVSI_DESELECTOTHERS.0 as u32)?;
+                crate::with(|a| a.gallery_sync_selection());
+                return Ok(());
             }
             let mut selected = std::collections::HashSet::new();
             if action == "invert" {
@@ -429,6 +488,7 @@ pub unsafe fn run(
                     .0 as u32,
                 )?;
             }
+            crate::with(|a| a.gallery_sync_selection());
             Ok(())
         }
         "panel" | "preview" | "navigation" => {
@@ -450,6 +510,7 @@ pub unsafe fn run(
                 "copy" => s!("copy"),
                 "cut" => s!("cut"),
                 "paste" => s!("paste"),
+                "undo" => s!("undo"),
                 "delete" => s!("delete"),
                 "properties" => s!("properties"),
                 "share" => s!("Windows.ModernShare"),

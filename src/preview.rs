@@ -1,10 +1,23 @@
-use std::{fs::File, io::Read, os::windows::fs::MetadataExt, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    os::windows::fs::MetadataExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{w, Interface, PCWSTR, PWSTR},
+    core::{w, Interface, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{COLORREF, PROPERTYKEY, RECT, SIZE},
         Graphics::Gdi::*,
-        System::Com::{CoTaskMemFree, StructuredStorage::PropVariantClear},
+        System::Com::{
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, StructuredStorage::PropVariantClear,
+            COINIT_APARTMENTTHREADED,
+        },
         UI::Shell::{PropertiesSystem::*, *},
     },
 };
@@ -13,20 +26,163 @@ use windows::{
 struct Selection {
     count: u32,
     id: String,
-    stamp: Option<(u64, u64)>,
     preview: bool,
 }
 
-#[derive(Default)]
 pub struct Preview {
     selection: Selection,
     name: String,
     rows: Vec<(&'static str, String)>,
     image: Option<Bitmap>,
     text: Option<String>,
+    worker: Worker,
+    generation: u64,
+    path: Option<String>,
+    next_stamp: Instant,
 }
 
 pub(crate) struct Bitmap(pub HBITMAP);
+
+// A Bitmap exclusively owns its GDI handle. Moving it transfers ownership; the
+// worker never selects it into a DC and stops accessing it before publication.
+// It is deliberately not Sync: drawing and deletion must never race.
+unsafe impl Send for Bitmap {}
+
+#[derive(Default)]
+struct Content {
+    rows: Vec<(&'static str, String)>,
+    image: Option<Bitmap>,
+    text: Option<String>,
+}
+
+struct Request {
+    generation: u64,
+    id: String,
+    path: Option<String>,
+    preview: bool,
+    check_stamp: bool,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    pending: Option<Request>,
+    completed: Option<(u64, Content)>,
+    busy: bool,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    mailbox: Mutex<Mailbox>,
+    wake: Condvar,
+    generation: AtomicU64,
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    running: bool,
+}
+
+impl Worker {
+    fn new() -> Self {
+        let shared = Arc::new(Shared::default());
+        let thread_shared = shared.clone();
+        let running = std::thread::Builder::new()
+            .name("shell-preview".into())
+            .spawn(move || unsafe {
+                // Shell objects are reconstructed and released on this STA;
+                // no COM interface or borrowed PIDL crosses the thread boundary.
+                let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let mut last_stamp = None;
+                loop {
+                    let request = {
+                        let mut mailbox = thread_shared
+                            .mailbox
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        while mailbox.pending.is_none() && !mailbox.stop {
+                            mailbox = thread_shared
+                                .wake
+                                .wait(mailbox)
+                                .unwrap_or_else(|p| p.into_inner());
+                        }
+                        if mailbox.stop {
+                            break;
+                        }
+                        mailbox.busy = true;
+                        mailbox.pending.take().unwrap()
+                    };
+                    let current =
+                        || thread_shared.generation.load(Ordering::Acquire) == request.generation;
+                    let mut result = None;
+                    if current() {
+                        let stamp = request
+                            .path
+                            .as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| (m.last_write_time(), m.len()));
+                        let identity = (request.id.clone(), request.preview, stamp);
+                        if !request.check_stamp || last_stamp.as_ref() != Some(&identity) {
+                            if current() {
+                                result = Some(load_content(&request, initialized, &current));
+                                if current() {
+                                    last_stamp = Some(identity);
+                                }
+                            }
+                        }
+                    }
+                    let mut mailbox = thread_shared
+                        .mailbox
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    mailbox.busy = false;
+                    if !mailbox.stop && current() {
+                        if let Some(content) = result {
+                            mailbox.completed = Some((request.generation, content));
+                        }
+                    }
+                }
+                if initialized {
+                    CoUninitialize();
+                }
+            })
+            .is_ok();
+        Self { shared, running }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        let mut mailbox = self
+            .shared
+            .mailbox
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        mailbox.stop = true;
+        mailbox.pending = None;
+        mailbox.completed = None;
+        self.shared.wake.notify_one();
+        // Do not join on the UI thread: a third-party Shell provider may block.
+        // The sole worker exits and releases its STA after that call returns.
+    }
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            selection: Selection::default(),
+            name: String::new(),
+            rows: Vec::new(),
+            image: None,
+            text: None,
+            worker: Worker::new(),
+            generation: 0,
+            path: None,
+            next_stamp: Instant::now(),
+        }
+    }
+}
 
 impl Drop for Bitmap {
     fn drop(&mut self) {
@@ -117,12 +273,82 @@ fn read_text(path: &Path) -> Option<String> {
     })
 }
 
+unsafe fn load_content(request: &Request, com: bool, current: &impl Fn() -> bool) -> Content {
+    let mut content = Content::default();
+    if request.preview && current() {
+        content.text = request
+            .path
+            .as_deref()
+            .and_then(|p| read_text(Path::new(p)));
+    }
+    if !current() {
+        return content;
+    }
+    let item = if com {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&request.id), None).ok()
+    } else {
+        None
+    };
+    if let Some(item) = item {
+        if content.text.is_none() && current() {
+            let side = if request.preview { 512 } else { 256 };
+            content.image = item
+                .cast::<IShellItemImageFactory>()
+                .and_then(|f| f.GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT))
+                .ok()
+                .map(Bitmap)
+                .filter(|image| {
+                    // Some providers ignore the requested size. Retain at most
+                    // one 512-square, 32-bit image per mailbox/UI/active load.
+                    let mut bm = BITMAP::default();
+                    GetObjectW(
+                        image.0.into(),
+                        std::mem::size_of::<BITMAP>() as i32,
+                        Some(std::ptr::addr_of_mut!(bm).cast()),
+                    ) != 0
+                        && bm.bmWidth > 0
+                        && bm.bmWidth <= side
+                        && bm.bmHeight.unsigned_abs() > 0
+                        && bm.bmHeight.unsigned_abs() <= side as u32
+                        && bm.bmPlanes == 1
+                        && (1..=32).contains(&bm.bmBitsPixel)
+                        && bm.bmWidthBytes > 0
+                        && bm.bmWidthBytes <= side * 4
+                });
+        }
+        if let Ok(props) = item.cast::<IShellItem2>() {
+            for (label, key) in [
+                ("Тип", w!("System.ItemTypeText")),
+                ("Размер", w!("System.Size")),
+                ("Изменён", w!("System.DateModified")),
+                ("Создан", w!("System.DateCreated")),
+                ("Разрешение", w!("System.Image.Dimensions")),
+            ] {
+                if !current() {
+                    return content;
+                }
+                if let Some(value) = property(&props, key) {
+                    content
+                        .rows
+                        .push((label, value.chars().take(2048).collect()));
+                }
+            }
+        }
+    }
+    if let Some(parent) = request.path.as_deref().and_then(|p| Path::new(p).parent()) {
+        content
+            .rows
+            .push(("Расположение", parent.display().to_string()));
+    }
+    content
+}
+
 impl Preview {
     pub unsafe fn new() -> Self {
         Self::default()
     }
 
-    /// Called from the visible panel's 300 ms timer on the browser STA.
+    /// Called from the visible panel's timer on the browser STA.
     pub unsafe fn update(&mut self, browser: &IExplorerBrowser, preview: bool) -> bool {
         let items = browser
             .GetCurrentView::<IFolderView2>()
@@ -148,56 +374,86 @@ impl Preview {
             .or_else(|| display(SIGDN_DESKTOPABSOLUTEPARSING))
             .or_else(|| display(SIGDN_NORMALDISPLAY))
             .unwrap_or_default();
-        let stamp = path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| (m.last_write_time(), m.len()));
-        let selection = Selection {
-            count,
-            id,
-            stamp,
-            preview,
-        };
-        if self.selection == selection {
-            return false;
+        let name = display(SIGDN_NORMALDISPLAY).unwrap_or_default();
+        self.refresh_path(path, id, name, count, preview)
+    }
+
+    pub unsafe fn update_paths(&mut self, paths: &[std::path::PathBuf], preview: bool) -> bool {
+        let path = (paths.len() == 1).then(|| paths[0].to_string_lossy().into_owned());
+        let id = path.clone().unwrap_or_default();
+        let name = paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.refresh_path(path, id, name, paths.len() as u32, preview)
+    }
+
+    unsafe fn refresh_path(
+        &mut self,
+        path: Option<String>,
+        id: String,
+        name: String,
+        count: u32,
+        preview: bool,
+    ) -> bool {
+        let selection = Selection { count, id, preview };
+        let changed = self.selection != selection;
+        if changed {
+            self.selection = selection;
+            self.path = path;
+            self.generation = self.generation.wrapping_add(1);
+            self.worker
+                .shared
+                .generation
+                .store(self.generation, Ordering::Release);
+            self.name = name;
+            self.rows.clear();
+            self.image = None;
+            self.text = None;
         }
-        *self = Self {
-            selection,
-            ..Self::default()
-        };
-        self.name = display(SIGDN_NORMALDISPLAY).unwrap_or_default();
-        let Some(item) = item else {
-            return true;
-        };
-        if preview {
-            self.text = path.as_deref().and_then(|p| read_text(Path::new(p)));
-        }
-        if self.text.is_none() {
-            let side = if preview { 512 } else { 256 };
-            self.image = item
-                .cast::<IShellItemImageFactory>()
-                .and_then(|f| f.GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT))
-                .ok()
-                .map(Bitmap);
-        }
-        if let Ok(props) = item.cast::<IShellItem2>() {
-            for (label, key) in [
-                ("Тип", w!("System.ItemTypeText")),
-                ("Размер", w!("System.Size")),
-                ("Изменён", w!("System.DateModified")),
-                ("Создан", w!("System.DateCreated")),
-                ("Разрешение", w!("System.Image.Dimensions")),
-            ] {
-                if let Some(value) = property(&props, key) {
-                    self.rows.push((label, value));
-                }
+        let mut dirty = changed;
+        let mut mailbox = self
+            .worker
+            .shared
+            .mailbox
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((generation, content)) = mailbox.completed.take() {
+            if generation == self.generation {
+                self.rows = content.rows;
+                self.image = content.image;
+                self.text = content.text;
+                dirty = true;
             }
         }
-        if let Some(parent) = path.as_deref().and_then(|p| Path::new(p).parent()) {
-            self.rows
-                .push(("Расположение", parent.display().to_string()));
+        let now = Instant::now();
+        let check_stamp = !changed
+            && self.path.is_some()
+            && now >= self.next_stamp
+            && !mailbox.busy
+            && mailbox.pending.is_none();
+        if changed {
+            // Replacing this slot cancels any queued selection, including when
+            // the user clears a selection while a provider is still running.
+            mailbox.pending = None;
         }
-        true
+        if self.worker.running
+            && self.selection.count == 1
+            && !self.selection.id.is_empty()
+            && (changed || check_stamp)
+        {
+            mailbox.pending = Some(Request {
+                generation: self.generation,
+                id: self.selection.id.clone(),
+                path: self.path.clone(),
+                preview,
+                check_stamp,
+            });
+            self.next_stamp = now + Duration::from_secs(2);
+            self.worker.shared.wake.notify_one();
+        }
+        dirty
     }
 
     pub unsafe fn paint(&mut self, dc: HDC, r: RECT, scale: f32, dark: bool, preview: bool) {

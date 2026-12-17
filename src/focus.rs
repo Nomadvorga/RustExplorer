@@ -19,7 +19,7 @@ impl App {
     unsafe fn focus_area(&mut self, area: FocusArea) {
         self.end_edit();
         self.focus_area = area;
-        if area.in_view() && !self.on_home() {
+        if area.in_view() && !self.tab().custom_view() {
             self.tab().view.focus();
         } else {
             if area == FocusArea::Tree {
@@ -41,13 +41,15 @@ impl App {
         let next = loop {
             index = (index + step) % areas.len();
             match areas[index] {
-                Header if !self.details_mode || self.on_home() => continue,
-                Status if self.on_home() => continue,
+                Header if !self.details_mode || (self.tab().custom_view() && !self.on_files()) => {
+                    continue
+                }
+                Status if self.tab().custom_view() && !self.on_files() => continue,
                 Tree if !self.side_visible => continue,
                 area => break area,
             }
         };
-        if self.focus_area == Header && next == Files {
+        if self.focus_area == Header && next == Files && !self.on_files() {
             self.focus_area = Files;
             let mut event = *msg;
             event.hwnd = GetFocus();
@@ -59,7 +61,7 @@ impl App {
         self.focus_area(next);
         // We already handled the direction. Within the Shell view, moving from
         // the focused file to the sorted column is always a forward F6.
-        if next == Header {
+        if next == Header && !self.on_files() {
             let mut event = *msg;
             event.hwnd = GetFocus();
             let mut saved = [0; 256];
@@ -83,6 +85,20 @@ impl App {
     pub(super) unsafe fn area_key(&mut self, key: VIRTUAL_KEY) -> bool {
         use FocusArea::*;
         match self.focus_area {
+            Header if self.on_files() => {
+                let file = self.tabs[self.index].files.as_mut().unwrap();
+                match key {
+                    VK_LEFT => file.header = (file.header + 3) % 4,
+                    VK_RIGHT => file.header = (file.header + 1) % 4,
+                    VK_SPACE | VK_RETURN => {
+                        let id = format!("file:sort:{}", file.header);
+                        self.files_action(&id);
+                    }
+                    VK_ESCAPE => self.focus_area(Files),
+                    _ => return false,
+                }
+                self.redraw();
+            }
             // The Shell owns the column filter and its Escape handling.
             Files | Header => return false,
             _ if key == VK_ESCAPE => self.focus_area(Files),
