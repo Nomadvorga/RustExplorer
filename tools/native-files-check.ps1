@@ -27,8 +27,21 @@ function Select-Ui([string]$name){
  ([System.Windows.Automation.SelectionItemPattern]$item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)).Select()
  $item.SetFocus();[UiNative]::FocusControl($h);Pause-Ui
 }
+function Clipboard-Ui([int]$key,[string]$verb){
+ $before=@(Get-Content -LiteralPath $env:RE_DIAGNOSTICS).Count
+ Key-Ui $key @(17)
+ # Installed Shell handlers can outlive Key-Ui's pause. Wait for this invocation
+ # to return before changing keyboard focus; file contents are checked below.
+ if(!(Wait-Ui {@(Get-Content -LiteralPath $env:RE_DIAGNOSTICS|Select-Object -Skip $before|Where-Object {$_.Contains("Files: invoked ${verb}: Ok(())")}).Count -gt 0})){
+  throw "Shell clipboard command did not complete: $verb"
+ }
+}
 function Navigate-Ui([string]$path){
- Key-Ui 76 @(17);Key-Ui 65 @(17);[UiNative]::Type($path);Key-Ui 13
+ Key-Ui 76 @(17)
+ if(!(Wait-Ui {[UiNative]::Class([UiNative]::Focus($h)) -eq 'Edit'})){throw 'Address editor did not receive focus'}
+ Key-Ui 65 @(17);[UiNative]::Type($path)
+ if(!(Wait-Ui {[UiNative]::EditValue([UiNative]::Focus($h)) -eq $path})){throw "Address editor did not receive the complete path: $path"}
+ Key-Ui 13
  if(!(Wait-Ui { [UiNative]::Title($h) -like ((Split-Path $path -Leaf)+'*') })){throw "Navigation did not complete: $path"}
  Pause-Ui 300
 }
@@ -89,19 +102,19 @@ try {
  Assert-Ui (Wait-Ui {@([UiNative]::Popups($h)|Where-Object {[UiNative]::Class($_) -eq 'RustExplorer.ContextPopup'}).Count -eq 1}) 'path-based-windows-context-menu'
  [UiNative]::Capture($h,"$out/context.png",$false);Key-Ui 27
   Assert-Ui (No-Shell-Ui) 'native-menu-does-not-create-shell-list'
-  Select-Ui '000-Renamed.txt';Key-Ui 67 @(17)
-  Navigate-Ui $child;Key-Ui 86 @(17)
+   Select-Ui '000-Renamed.txt';Clipboard-Ui 67 'copy'
+   Navigate-Ui $child;Clipboard-Ui 86 'paste'
   Assert-Ui (Wait-Ui {Test-Path -LiteralPath (Join-Path $child '000-Renamed.txt') -PathType Leaf}) 'clipboard-copy-paste-uses-real-paths'
   Assert-Ui ([IO.File]::ReadAllText((Join-Path $child '000-Renamed.txt')) -eq 'Owned native file 0') 'copied-file-content-is-real'
   Assert-Ui (Wait-Ui {Item-Ui 'needle-β.txt'}) 'child-folder-navigation-is-native'
-  Select-Ui 'needle-β.txt';Key-Ui 88 @(17);Navigate-Ui $fixture;Key-Ui 86 @(17)
+   Select-Ui 'needle-β.txt';Clipboard-Ui 88 'cut';Navigate-Ui $fixture;Clipboard-Ui 86 'paste'
   Assert-Ui (Wait-Ui {(Test-Path -LiteralPath (Join-Path $fixture 'needle-β.txt') -PathType Leaf) -and !(Test-Path -LiteralPath (Join-Path $child 'needle-β.txt'))}) 'clipboard-cut-paste-moves-real-file'
   # Restore the nested search fixture without using the application clipboard.
   Move-Item -LiteralPath (Join-Path $fixture 'needle-β.txt') -Destination (Join-Path $child 'needle-β.txt')
   Navigate-Ui $fixture
   Select-Ui 'Document001.txt'
   (Item-Ui 'Document002.txt').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).AddToSelection()
-  Key-Ui 67 @(17);Navigate-Ui $child;Key-Ui 86 @(17)
+   Clipboard-Ui 67 'copy';Navigate-Ui $child;Clipboard-Ui 86 'paste'
   Assert-Ui (Wait-Ui {(Test-Path -LiteralPath (Join-Path $child 'Document001.txt')) -and (Test-Path -LiteralPath (Join-Path $child 'Document002.txt'))}) 'multiple-selection-copies-all-real-files'
   Assert-Ui ([IO.File]::ReadAllText((Join-Path $child 'Document001.txt')) -eq 'Owned native file 1' -and [IO.File]::ReadAllText((Join-Path $child 'Document002.txt')) -eq 'Owned native file 2') 'multiple-selection-keeps-both-file-contents'
   Navigate-Ui $fixture
@@ -137,9 +150,9 @@ try {
   (Item-Ui 'cross-parent-beta.txt').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).AddToSelection()
   Key-Ui 93
   Assert-Ui (Wait-Ui {@([UiNative]::Popups($h)|Where-Object {[UiNative]::Class($_) -eq 'RustExplorer.ContextPopup'}).Count -eq 1}) 'cross-folder-selection-opens-real-context-menu'
-  Key-Ui 27;Key-Ui 67 @(17)
+   Key-Ui 27;Clipboard-Ui 67 'copy'
   $target=Join-Path $child 'Copies';[void][IO.Directory]::CreateDirectory($target)
-  Navigate-Ui $target;Key-Ui 86 @(17)
+   Navigate-Ui $target;Clipboard-Ui 86 'paste'
   Assert-Ui (Wait-Ui {(Test-Path -LiteralPath (Join-Path $target 'cross-parent-alpha.txt')) -and (Test-Path -LiteralPath (Join-Path $target 'cross-parent-beta.txt'))}) 'cross-folder-selection-copies-all-results'
   Assert-Ui ([IO.File]::ReadAllText((Join-Path $target 'cross-parent-alpha.txt')) -eq 'Owned first search result' -and [IO.File]::ReadAllText((Join-Path $target 'cross-parent-beta.txt')) -eq 'Owned second search result') 'cross-folder-copy-preserves-result-contents'
   Navigate-Ui $fixture

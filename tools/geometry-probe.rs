@@ -4,6 +4,13 @@ thread_local! { static GEOMETRY_MAX:std::cell::Cell<std::time::Duration>=const{s
 fn geometry_record(elapsed: std::time::Duration) {
     GEOMETRY_MAX.with(|v| v.set(v.get().max(elapsed)));
 }
+fn geometry_standard_settings() -> crate::options::Settings {
+    let mut settings = crate::options::Settings::default();
+    settings.set(crate::options::Key::Compact, 0);
+    settings.set(crate::options::Key::ItemCheckboxes, 0);
+    settings.set(crate::options::Key::IconsOnly, 0);
+    settings
+}
 pub unsafe fn geometry_probe(out: &std::path::Path, windowed: bool) {
     use std::{fs, io::Write, time::Duration};
     let mut checks = fs::File::create(out.join("checks.csv")).unwrap();
@@ -86,6 +93,7 @@ pub unsafe fn geometry_probe(out: &std::path::Path, windowed: bool) {
     // Its independent synchronous implementation is confined to 51 names.
     let small = fixture(51);
     let mut small_page = Page::default();
+    small_page.set_settings(geometry_standard_settings());
     for scale in [1., 1.5] {
         for (mode, size) in [
             (1, 33),
@@ -148,6 +156,7 @@ pub unsafe fn geometry_probe(out: &std::path::Path, windowed: bool) {
     }
     let large = fixture(100_000);
     let mut page = Page::default();
+    page.set_settings(geometry_standard_settings());
     // First-paint and navigation responsiveness include real filename rendering.
     for (mode, size) in [(1, 48), (1, 96), (1, 256), (3, 16)] {
         page.set_mode(mode, size);
@@ -544,6 +553,7 @@ unsafe fn geometry_native(dc: HDC, out: &std::path::Path) -> (usize, usize, i32)
     let text = std::fs::read_to_string(out.join("native-rectangles.tsv")).unwrap();
     let mut page = Page::default();
     let mut body = RECT::default();
+    page.set_settings(geometry_standard_settings());
     let mut state = String::new();
     let (mut states, mut items, mut maximum) = (0, 0, 0);
     let clip = |rect: RECT, body: RECT| RECT {

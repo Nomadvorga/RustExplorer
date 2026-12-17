@@ -47,7 +47,7 @@ pub unsafe fn probe_reference(dc:HDC,body:RECT,entries:&[Entry],mode:i32,size:i3
 '@
 [IO.File]::WriteAllText("$outPath/reference.rs",(($baseline -join "`n")+"`n"+$referenceProbe))
 $probeHost=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'geometry-host.rs'))
-$probeHost=$probeHost.Replace('__VIEW__',("$outPath/view.rs").Replace('\','/')).Replace('__REFERENCE__',("$outPath/reference.rs").Replace('\','/')).Replace('__MEDIA__',(Join-Path $repo 'src/files/media.rs').Replace('\','/')).Replace('__INPUT__',(Join-Path $repo 'src/files/input.rs').Replace('\','/')).Replace('__FOLDER__',(Join-Path $repo 'src/folder_view.rs').Replace('\','/'))
+$probeHost=$probeHost.Replace('__VIEW__',("$outPath/view.rs").Replace('\','/')).Replace('__REFERENCE__',("$outPath/reference.rs").Replace('\','/')).Replace('__MEDIA__',(Join-Path $repo 'src/files/media.rs').Replace('\','/')).Replace('__INPUT__',(Join-Path $repo 'src/files/input.rs').Replace('\','/')).Replace('__FOLDER__',(Join-Path $repo 'src/folder_view.rs').Replace('\','/')).Replace('__OPTIONS__',(Join-Path $repo 'src/options.rs').Replace('\','/')).Replace('__DIAGNOSTICS__',(Join-Path $repo 'src/diagnostics.rs').Replace('\','/'))
 [IO.File]::WriteAllText("$outPath/host.rs",$probeHost)
 $windows=Get-ChildItem -LiteralPath $DependencyDirectory -Filter 'libwindows-*.rlib'|Sort-Object LastWriteTime -Descending|Select-Object -First 1
 if(!$windows){throw 'Build the isolated application before running this check'}
@@ -55,7 +55,7 @@ $rustc=Get-Command rustc -ErrorAction SilentlyContinue
 if(!$rustc){$rustc=Get-Item "$env:USERPROFILE/.cargo/bin/rustc.exe"}
 & $rustc --edition 2021 -C opt-level=3 "$outPath/host.rs" -L "dependency=$DependencyDirectory" --extern "windows=$($windows.FullName)" -o "$outPath/geometry-probe.exe"
 if($LASTEXITCODE -ne 0){throw 'Geometry source probe compilation failed'}
-[pscustomobject]@{Source=$view;ViewSHA256=(Get-FileHash -Algorithm SHA256 $view).Hash;GeometrySHA256=(Get-FileHash -Algorithm SHA256 $geometry).Hash;MediaSHA256=(Get-FileHash -Algorithm SHA256 (Join-Path $repo 'src/files/media.rs')).Hash;Baseline='9143c2a';Reference=$Reference;Dependency=$windows.FullName;OS=[Environment]::OSVersion.VersionString;Windowed=[bool]$Windowed}|ConvertTo-Json|Set-Content "$outPath/run.json" -Encoding utf8
+[pscustomobject]@{Source=$view;ViewSHA256=(Get-FileHash -Algorithm SHA256 $view).Hash;GeometrySHA256=(Get-FileHash -Algorithm SHA256 $geometry).Hash;MediaSHA256=(Get-FileHash -Algorithm SHA256 (Join-Path $repo 'src/files/media.rs')).Hash;OptionsSHA256=(Get-FileHash -Algorithm SHA256 (Join-Path $repo 'src/options.rs')).Hash;DiagnosticsSHA256=(Get-FileHash -Algorithm SHA256 (Join-Path $repo 'src/diagnostics.rs')).Hash;Baseline='9143c2a';Reference=$Reference;Dependency=$windows.FullName;OS=[Environment]::OSVersion.VersionString;Windowed=[bool]$Windowed}|ConvertTo-Json|Set-Content "$outPath/run.json" -Encoding utf8
 $probeArgs=@($outPath)
 if($Windowed){$probeArgs+='windowed'}
 & "$outPath/geometry-probe.exe" @probeArgs *> "$outPath/probe.log"

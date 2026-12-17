@@ -73,6 +73,10 @@ mod paint {
 }
 #[path = "__FOLDER__"]
 mod folder_view;
+#[path = "__OPTIONS__"]
+mod options;
+#[path = "__DIAGNOSTICS__"]
+mod diagnostics;
 mod files {
     pub mod model {
         #[derive(Clone)]
