@@ -108,6 +108,7 @@ unsafe fn verb(cm: &IContextMenu, id: u32) -> String {
 fn row(id: &str, title: &str, icon: &str, hint: &str, submenu: bool) -> Row {
     Row {
         checked: false,
+        disabled: false,
         id: id.into(),
         title: title.into(),
         icon: icon.into(),
@@ -436,14 +437,36 @@ unsafe fn selection_types(items: &IShellItemArray, folder: bool) -> Vec<String> 
     types
 }
 
+struct ExplorerCommand {
+    command: IExplorerCommand,
+    ancestors: Vec<IExplorerCommand>,
+}
+
+impl ExplorerCommand {
+    unsafe fn enabled(&self, items: &IShellItemArray) -> bool {
+        self.ancestors.iter().chain([&self.command]).all(|cmd| {
+            cmd.GetState(items, false)
+                .is_ok_and(|state| state & (ECS_DISABLED.0 | ECS_HIDDEN.0) as u32 == 0)
+        })
+    }
+
+    unsafe fn invoke(&self, items: &IShellItemArray) -> Result<()> {
+        if self.enabled(items) {
+            self.command.Invoke(items, None)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 unsafe fn explorer_row(
     cmd: &IExplorerCommand,
     items: &IShellItemArray,
     view: Option<&IShellView>,
-    commands: &mut Vec<IExplorerCommand>,
-    depth: usize,
+    commands: &mut Vec<ExplorerCommand>,
+    ancestors: &[IExplorerCommand],
 ) -> Option<Row> {
-    if depth >= 4 {
+    if ancestors.len() >= 4 {
         return None;
     }
     if let (Some(view), Ok(site)) = (
@@ -452,7 +475,8 @@ unsafe fn explorer_row(
     ) {
         let _ = site.SetSite(view);
     }
-    if !cmd.GetState(items, false).is_ok_and(|state| state & 3 == 0) {
+    let state = cmd.GetState(items, false).ok()?;
+    if state & ECS_HIDDEN.0 as u32 != 0 {
         return None;
     }
     let title = shell_string(cmd.GetTitle(items).ok()?).replace('&', "");
@@ -460,8 +484,45 @@ unsafe fn explorer_row(
         return None;
     }
     let mut entry = row(&format!("ext{}", commands.len()), &title, "", "", false);
+    entry.disabled = state & ECS_DISABLED.0 as u32 != 0;
+    entry.checked = state & ECS_CHECKED.0 as u32 != 0;
+    entry.submenu = cmd.GetFlags().unwrap_or(0) & ECF_HASSUBCOMMANDS.0 as u32 != 0;
     entry.image = command_icon(cmd, items).unwrap_or_default();
-    commands.push(cmd.clone());
+    commands.push(ExplorerCommand {
+        command: cmd.clone(),
+        ancestors: ancestors.to_vec(),
+    });
+    if !entry.disabled {
+        entry.children = explorer_children(cmd, items, view, commands, ancestors);
+        for child in &mut entry.children {
+            if child.image.0.is_invalid() {
+                child.image = CopyIcon(entry.image.0).ok().map(Icon).unwrap_or_default();
+            }
+        }
+    }
+    entry.submenu |= !entry.children.is_empty();
+    Some(entry)
+}
+
+unsafe fn explorer_children(
+    cmd: &IExplorerCommand,
+    items: &IShellItemArray,
+    view: Option<&IShellView>,
+    commands: &mut Vec<ExplorerCommand>,
+    ancestors: &[IExplorerCommand],
+) -> Vec<Row> {
+    if !cmd
+        .GetState(items, false)
+        .is_ok_and(|state| state & (ECS_DISABLED.0 | ECS_HIDDEN.0) as u32 == 0)
+    {
+        return Vec::new();
+    }
+    let mut parents = ancestors.to_vec();
+    parents.push(cmd.clone());
+    let mut rows = Vec::new();
+    if parents.len() >= 4 {
+        return rows;
+    }
     if let Ok(children) = cmd.EnumSubCommands() {
         for _ in 0..128 {
             let mut slot = [None];
@@ -469,16 +530,12 @@ unsafe fn explorer_row(
                 break;
             }
             let Some(child) = slot[0].take() else { break };
-            if let Some(mut row) = explorer_row(&child, items, view, commands, depth + 1) {
-                if row.image.0.is_invalid() {
-                    row.image = CopyIcon(entry.image.0).ok().map(Icon).unwrap_or_default();
-                }
-                entry.children.push(row);
+            if let Some(row) = explorer_row(&child, items, view, commands, &parents) {
+                rows.push(row);
             }
         }
     }
-    entry.submenu = !entry.children.is_empty();
-    Some(entry)
+    rows
 }
 
 // Only promote commands present in this particular menu. Keep the original
@@ -658,9 +715,6 @@ unsafe fn submenu_rows(
             }
             continue;
         }
-        if info.fState.0 & MFS_DISABLED.0 != 0 {
-            continue;
-        }
         let sub = !info.hSubMenu.is_invalid();
         if !sub && !(FIRST..=LAST).contains(&info.wID) {
             continue;
@@ -670,10 +724,12 @@ unsafe fn submenu_rows(
             continue;
         }
         let mut entry = row(&format!("native{}", info.wID), &title, "", "", sub);
+        entry.disabled = info.fState.0 & MFS_DISABLED.0 != 0;
+        entry.checked = info.fState.contains(MFS_CHECKED);
         entry.image = menu_image(menu, pos)
             .or_else(|| fallback.and_then(|i| CopyIcon(i.0).ok().map(Icon)))
             .unwrap_or_default();
-        if sub {
+        if sub && !entry.disabled {
             entry.children = submenu_rows(cm, info.hSubMenu, pos, fallback, depth + 1);
             if entry.children.is_empty() {
                 continue;
@@ -985,10 +1041,7 @@ unsafe fn run_context(
                 continue;
             };
             let sub = !info.hSubMenu.is_invalid();
-            if info.fType.contains(MFT_SEPARATOR)
-                || info.fState.0 & MFS_DISABLED.0 != 0
-                || (!sub && !(FIRST..=LAST).contains(&info.wID))
-            {
+            if info.fType.contains(MFT_SEPARATOR) || (!sub && !(FIRST..=LAST).contains(&info.wID)) {
                 continue;
             }
             let mut buf = [0; 512];
@@ -1011,6 +1064,8 @@ unsafe fn run_context(
                 let caption = if caption.is_empty() { &title } else { caption };
                 if !caption.is_empty() {
                     let mut entry = row(&pos.to_string(), caption, icon, hint, sub);
+                    entry.disabled = info.fState.0 & MFS_DISABLED.0 != 0;
+                    entry.checked = info.fState.contains(MFS_CHECKED);
                     entry.image = menu_image(menu.0, pos)
                         .or_else(|| {
                             (title.eq_ignore_ascii_case("WinRAR"))
@@ -1018,7 +1073,7 @@ unsafe fn run_context(
                                 .flatten()
                         })
                         .unwrap_or_default();
-                    if sub {
+                    if sub && !entry.disabled {
                         entry.children = submenu_rows(
                             &cm,
                             info.hSubMenu,
@@ -1112,7 +1167,7 @@ unsafe fn run_context(
             if let Ok(initializer) = cmd.cast::<IInitializeCommand>() {
                 let _ = initializer.Initialize(&HSTRING::from(&registered.verb), None);
             }
-            let Some(entry) = explorer_row(&cmd, items, view, &mut extensions, 0) else {
+            let Some(entry) = explorer_row(&cmd, items, view, &mut extensions, &[]) else {
                 continue;
             };
             crate::diagnostics::trace(format!("Context: installed command {}", entry.title));
@@ -1187,14 +1242,15 @@ unsafe fn run_context(
     ));
     for row in &rows {
         crate::diagnostics::trace(format!(
-            "Context row: {} | {} | {}",
+            "Context row: {} | {} | {} | disabled={}",
             row.id,
             row.title,
             row.children
                 .iter()
                 .map(|r| r.title.as_str())
                 .collect::<Vec<_>>()
-                .join("; ")
+                .join("; "),
+            row.disabled
         ));
     }
     crate::diagnostics::trace(format!("Context: ready in {:?}", started.elapsed()));
@@ -1207,7 +1263,7 @@ unsafe fn run_context(
         .and_then(|s| s.parse::<u32>().ok())
     {
         if (FIRST..=LAST).contains(&id) {
-            return invoke_id(owner, screen, &cm, id);
+            return invoke_id(owner, screen, &cm, menu.0, id);
         }
     }
     if let Some(items) = &selected {
@@ -1246,46 +1302,29 @@ unsafe fn run_context(
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|i| extensions.get(i))
         {
+            if !cmd.enabled(items) {
+                return Ok(());
+            }
             if let (Some(view), Ok(site)) = (
                 view,
-                cmd.cast::<windows::Win32::System::Ole::IObjectWithSite>(),
+                cmd.command
+                    .cast::<windows::Win32::System::Ole::IObjectWithSite>(),
             ) {
                 let _ = site.SetSite(view);
             }
-            if let Ok(children) = cmd.EnumSubCommands() {
-                let mut commands = Vec::new();
-                let mut options = Vec::new();
-                loop {
-                    let mut slot = [None];
-                    if children.Next(&mut slot, None).is_err() {
-                        break;
-                    }
-                    let Some(child) = slot[0].take() else { break };
-                    if child.GetState(items, false).is_ok_and(|v| v & 3 != 0) {
-                        continue;
-                    }
-                    let Ok(label) = child.GetTitle(items) else {
-                        continue;
-                    };
-                    let text = label.to_string().unwrap_or_default().replace('&', "");
-                    windows::Win32::System::Com::CoTaskMemFree(Some(label.0.cast()));
-                    if text.is_empty() {
-                        continue;
-                    }
-                    options.push(row(&commands.len().to_string(), &text, "", "", false));
-                    commands.push(child);
+            let mut commands = Vec::new();
+            let options =
+                explorer_children(&cmd.command, items, view, &mut commands, &cmd.ancestors);
+            if !options.is_empty() {
+                if let Some(action) = popup::show(owner, screen, &options, &[], dark)
+                    .and_then(|s| s.strip_prefix("ext")?.parse::<usize>().ok())
+                    .and_then(|i| commands.get(i))
+                {
+                    return action.invoke(items);
                 }
-                if !options.is_empty() {
-                    if let Some(action) = popup::show(owner, screen, &options, &[], dark)
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| commands.get(i))
-                    {
-                        return action.Invoke(items, None);
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
-            return cmd.Invoke(items, None);
+            return cmd.invoke(items);
         }
     }
     let id = match choice.as_str() {
@@ -1302,6 +1341,9 @@ unsafe fn run_context(
                 return Ok(());
             };
             let info = item(menu.0, pos)?;
+            if info.fState.0 & MFS_DISABLED.0 != 0 {
+                return Ok(());
+            }
             if info.hSubMenu.is_invalid() {
                 info.wID
             } else {
@@ -1316,7 +1358,7 @@ unsafe fn run_context(
             }
         }
     };
-    if !(FIRST..=LAST).contains(&id) {
+    if !menu_command_enabled(menu.0, id) {
         return Ok(());
     }
     if selection
@@ -1331,10 +1373,45 @@ unsafe fn run_context(
             crate::files::command(owner, "rename", screen)
         };
     }
-    invoke_id(owner, screen, &cm, id)
+    invoke_id(owner, screen, &cm, menu.0, id)
 }
 
-unsafe fn invoke_id(owner: HWND, screen: POINT, cm: &IContextMenu, id: u32) -> Result<()> {
+// Check the live HMENU, including its ancestors, rather than trusting the copy
+// painted before a handler had another chance to update command availability.
+unsafe fn menu_command_enabled(menu: HMENU, id: u32) -> bool {
+    unsafe fn find(menu: HMENU, id: u32, depth: usize) -> Option<bool> {
+        if depth >= 32 {
+            return None;
+        }
+        for pos in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
+            let Ok(info) = item(menu, pos) else { continue };
+            if info.fType.contains(MFT_SEPARATOR) {
+                continue;
+            }
+            let enabled = info.fState.0 & MFS_DISABLED.0 == 0;
+            if !info.hSubMenu.is_invalid() {
+                if let Some(child) = find(info.hSubMenu, id, depth + 1) {
+                    return Some(enabled && child);
+                }
+            } else if info.wID == id {
+                return Some(enabled);
+            }
+        }
+        None
+    }
+    (FIRST..=LAST).contains(&id) && find(menu, id, 0) == Some(true)
+}
+
+unsafe fn invoke_id(
+    owner: HWND,
+    screen: POINT,
+    cm: &IContextMenu,
+    menu: HMENU,
+    id: u32,
+) -> Result<()> {
+    if !menu_command_enabled(menu, id) {
+        return Ok(());
+    }
     crate::diagnostics::trace(format!("Context: invoke {} ({id})", verb(cm, id)));
     let offset = (id - FIRST) as usize;
     let invoke = CMINVOKECOMMANDINFOEX {
@@ -1404,7 +1481,8 @@ pub unsafe fn new_menu(owner: HWND, view: &IShellView, screen: POINT, dark: bool
     cm.QueryContextMenu(menu.0, 0, FIRST, LAST, CMF_NORMAL)
         .ok()?;
     for pos in 0..GetMenuItemCount(Some(menu.0)).max(0) as u32 {
-        let sub = item(menu.0, pos)?.hSubMenu;
+        let info = item(menu.0, pos)?;
+        let sub = info.hSubMenu;
         if sub.is_invalid()
             || !matches!(
                 menu_title(menu.0, pos).to_lowercase().as_str(),
@@ -1412,6 +1490,9 @@ pub unsafe fn new_menu(owner: HWND, view: &IShellView, screen: POINT, dark: bool
             )
         {
             continue;
+        }
+        if info.fState.0 & MFS_DISABLED.0 != 0 {
+            return Ok(true);
         }
         let w = WPARAM(sub.0 as usize);
         let l = LPARAM(pos as isize);
@@ -1423,10 +1504,7 @@ pub unsafe fn new_menu(owner: HWND, view: &IShellView, screen: POINT, dark: bool
         let mut rows = Vec::new();
         for index in 0..GetMenuItemCount(Some(sub)).max(0) as u32 {
             let info = item(sub, index)?;
-            if !(FIRST..=LAST).contains(&info.wID)
-                || info.fState.0 & MFS_DISABLED.0 != 0
-                || info.fType.contains(MFT_SEPARATOR)
-            {
+            if !(FIRST..=LAST).contains(&info.wID) || info.fType.contains(MFT_SEPARATOR) {
                 continue;
             }
             let title = menu_title(sub, index);
@@ -1434,6 +1512,8 @@ pub unsafe fn new_menu(owner: HWND, view: &IShellView, screen: POINT, dark: bool
                 continue;
             }
             let mut option = row(&info.wID.to_string(), &title, "\u{e7c3}", "", false);
+            option.disabled = info.fState.0 & MFS_DISABLED.0 != 0;
+            option.checked = info.fState.contains(MFS_CHECKED);
             option.image = menu_image(sub, index).unwrap_or_default();
             rows.push(option);
         }
@@ -1443,7 +1523,7 @@ pub unsafe fn new_menu(owner: HWND, view: &IShellView, screen: POINT, dark: bool
         if let Some(id) = popup::toolbar(owner, screen, &rows, dark, popup::Style::New)
             .and_then(|s| s.parse().ok())
         {
-            invoke_id(owner, screen, &cm, id)?;
+            invoke_id(owner, screen, &cm, menu.0, id)?;
         }
         return Ok(true);
     }
@@ -1466,7 +1546,7 @@ pub unsafe fn favorite(owner: HWND, view: &IShellView, screen: POINT) -> Result<
                     | "remove from favorites"
             )
         {
-            return invoke_id(owner, screen, &cm, info.wID);
+            return invoke_id(owner, screen, &cm, menu.0, info.wID);
         }
     }
     Err(windows::Win32::Foundation::E_NOTIMPL.into())
@@ -1485,3 +1565,6 @@ pub unsafe fn show(
         eprintln!("Shell context menu: {error}");
     }
 }
+
+#[cfg(test)]
+mod tests;

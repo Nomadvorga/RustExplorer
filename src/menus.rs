@@ -50,6 +50,7 @@ pub unsafe fn breadcrumb(
         .into_iter()
         .map(|(title, path)| popup::Row {
             checked: false,
+            disabled: false,
             id: path,
             title,
             image: Default::default(),
@@ -81,6 +82,7 @@ pub unsafe fn address(h: HWND, p: POINT) -> bool {
     ]
     .map(|(id, title, icon)| popup::Row {
         checked: false,
+        disabled: false,
         id: id.into(),
         title: title.into(),
         icon: icon.into(),

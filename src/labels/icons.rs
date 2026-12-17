@@ -12,6 +12,13 @@ pub struct CommandIcon<'a> {
 }
 
 impl<'a> CommandIcon<'a> {
+    pub fn muted(mut self, ink: u32) -> Self {
+        self.ink = ink;
+        self.accent = ink;
+        self.active = false;
+        self
+    }
+
     pub fn radio(rect: RECT, ink: u32) -> Self {
         Self {
             id: "radio",

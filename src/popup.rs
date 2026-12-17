@@ -19,6 +19,7 @@ pub struct Row {
     pub image: crate::sidebar::Icon,
     pub children: Vec<Row>,
     pub checked: bool,
+    pub disabled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -370,7 +371,7 @@ impl<'a> Menu<'a> {
         }
     }
 
-    fn hit(&self, l: LPARAM) -> Option<usize> {
+    fn hit_item(&self, l: LPARAM) -> Option<usize> {
         let x = l.0 as i16 as i32;
         let y = (l.0 >> 16) as i16 as i32;
         if !(0..self.height - self.hidden.get()).contains(&y) {
@@ -383,74 +384,131 @@ impl<'a> Menu<'a> {
         })
     }
 
+    fn enabled(&self, index: usize) -> bool {
+        self.items.get(index).is_some_and(|item| !item.row.disabled)
+    }
+
+    fn hit(&self, l: LPARAM) -> Option<usize> {
+        self.hit_item(l).filter(|&i| self.enabled(i))
+    }
+
+    // Body indices precede strip indices even when the strip is painted first.
+    // Search each candidate at most once, including an entirely disabled menu.
+    fn find_enabled(
+        &self,
+        start: usize,
+        forward: bool,
+        range: std::ops::Range<usize>,
+    ) -> Option<usize> {
+        if !range.contains(&start) {
+            return None;
+        }
+        if forward {
+            (start..range.end)
+                .chain(range.start..start)
+                .find(|&i| self.enabled(i))
+        } else {
+            (range.start..=start)
+                .rev()
+                .chain((start + 1..range.end).rev())
+                .find(|&i| self.enabled(i))
+        }
+    }
+
+    fn edge(&self, first: bool) -> Option<usize> {
+        let n = self.items.len();
+        let start = if first {
+            if self.strip_first && self.strip < n {
+                self.strip
+            } else {
+                0
+            }
+        } else if self.strip_first && self.strip > 0 {
+            self.strip - 1
+        } else {
+            n.checked_sub(1)?
+        };
+        self.find_enabled(start, first, 0..n)
+    }
+
+    fn choose(&self, index: usize) {
+        if self.enabled(index) {
+            self.chosen.set(Some(index));
+            self.done.set(true);
+        }
+    }
+
     fn key(&self, key: VIRTUAL_KEY) {
         let n = self.items.len();
-        let current = self.hot.get();
+        let current = self.hot.get().filter(|&i| self.enabled(i));
+        self.hot.set(current);
         let next = match key {
-            VK_PRIOR if self.page < n => current
-                .unwrap_or(self.first.get())
-                .saturating_sub(self.page),
+            VK_PRIOR if self.page < n => {
+                let start = current
+                    .unwrap_or(self.first.get())
+                    .saturating_sub(self.page);
+                (0..=start)
+                    .rev()
+                    .chain(start + 1..n)
+                    .find(|&i| self.enabled(i))
+            }
             VK_NEXT if self.page < n => {
-                (current.unwrap_or(self.first.get()) + self.page).min(n - 1)
+                let start = (current.unwrap_or(self.first.get()) + self.page).min(n - 1);
+                (start..n)
+                    .chain((0..start).rev())
+                    .find(|&i| self.enabled(i))
             }
             VK_ESCAPE | VK_MENU | VK_F10 => {
                 self.done.set(true);
                 return;
             }
             VK_RETURN | VK_SPACE => {
-                if current.is_some() {
-                    self.chosen.set(current);
-                    self.done.set(true);
+                if let Some(i) = current {
+                    self.choose(i);
                 }
                 return;
             }
-            VK_HOME => {
-                if self.strip_first {
-                    self.strip
-                } else {
-                    0
-                }
-            }
-            VK_END => {
-                if self.strip_first {
-                    self.strip.saturating_sub(1)
-                } else {
-                    n - 1
-                }
-            }
-            VK_TAB | VK_DOWN => {
-                current.map_or(if self.strip_first { self.strip } else { 0 }, |i| {
-                    if key == VK_DOWN && i >= self.strip {
+            VK_HOME => self.edge(true),
+            VK_END => self.edge(false),
+            VK_TAB | VK_DOWN => current.map_or_else(
+                || self.edge(true),
+                |i| {
+                    let start = if key == VK_DOWN && i >= self.strip {
                         0
                     } else {
                         (i + 1) % n
-                    }
-                })
-            }
-            VK_UP => current.map_or(
-                if self.strip_first {
-                    self.strip.saturating_sub(1)
-                } else {
-                    n - 1
+                    };
+                    self.find_enabled(start, true, 0..n)
                 },
-                |i| i.min(self.strip).checked_sub(1).unwrap_or(n - 1),
+            ),
+            VK_UP => current.map_or_else(
+                || self.edge(false),
+                |i| {
+                    self.find_enabled(
+                        i.min(self.strip).checked_sub(1).unwrap_or(n - 1),
+                        false,
+                        0..n,
+                    )
+                },
             ),
             VK_LEFT | VK_RIGHT => {
                 let Some(i) = current else { return };
                 if i < self.strip {
                     if key == VK_RIGHT && self.items[i].row.submenu {
-                        self.chosen.set(current);
-                        self.done.set(true);
+                        self.choose(i);
                     } else if key == VK_LEFT {
                         self.done.set(true);
                     }
                     return;
                 }
                 let count = n - self.strip;
-                self.strip + (i - self.strip + if key == VK_RIGHT { 1 } else { count - 1 }) % count
+                let start = self.strip
+                    + (i - self.strip + if key == VK_RIGHT { 1 } else { count - 1 }) % count;
+                self.find_enabled(start, key == VK_RIGHT, self.strip..n)
             }
             _ => return,
         };
+        let Some(next) = next else { return };
         if next < self.first.get() {
             self.first.set(next);
         } else if next >= self.first.get() + self.page {
@@ -545,8 +603,22 @@ impl<'a> Menu<'a> {
         for i in self.visible() {
             let item = &self.items[i];
             let row = item.row;
+            let disabled = if self.dark { 0x8f8f8f } else { 0xa0a0a0 };
+            let fg = if row.disabled { disabled } else { fg };
+            let muted = if row.disabled { disabled } else { muted };
+            let symbol = |icon: crate::labels::CommandIcon<'a>| {
+                if row.disabled {
+                    icon.muted(disabled)
+                } else {
+                    icon
+                }
+            };
             let r = self.items[i - self.first.get()].rect;
-            if self.hot.get() == Some(i) && self.keyboard.get() && (command || i < self.strip) {
+            if !row.disabled
+                && self.hot.get() == Some(i)
+                && self.keyboard.get()
+                && (command || i < self.strip)
+            {
                 let inset = if self.style == Style::More { 3 } else { 0 };
                 let outset = if self.style == Style::More { px(3) } else { 0 };
                 for (n, c) in [
@@ -560,7 +632,7 @@ impl<'a> Menu<'a> {
                     let d = px(12 - 2 * n);
                     let _ = RoundRect(dc, x, r.top + y, w - x + 1, r.bottom - y + 1, d, d);
                 }
-            } else if self.hot.get() == Some(i) {
+            } else if !row.disabled && self.hot.get() == Some(i) {
                 SetDCBrushColor(
                     dc,
                     COLORREF(if self.pressed.get() == Some(i) {
@@ -589,25 +661,15 @@ impl<'a> Menu<'a> {
                         r.top + px(25),
                     );
                     if !row.image.0.is_invalid() {
-                        let _ = DrawIconEx(
-                            dc,
-                            bounds.left,
-                            bounds.top,
-                            row.image.0,
-                            px(16),
-                            px(16),
-                            0,
-                            None,
-                            DI_NORMAL,
-                        );
-                    } else if let Some(symbol) = crate::labels::CommandIcon::flyout(
+                        paint_image(dc, row.image.0, bounds, row.disabled, disabled);
+                    } else if let Some(icon) = crate::labels::CommandIcon::flyout(
                         &row.id,
                         &row.icon,
                         bounds,
                         self.dark,
                         self.accent,
                     ) {
-                        icons.push(symbol);
+                        icons.push(symbol(icon));
                     } else {
                         labels.push(
                             crate::labels::Label::new(bounds, &row.icon, fg, px(16), false)
@@ -657,7 +719,9 @@ impl<'a> Menu<'a> {
                 } else {
                     12
                 });
-                let color = if row.submenu || row.id == "open" {
+                let color = if row.disabled {
+                    disabled
+                } else if row.submenu || row.id == "open" {
                     accent
                 } else {
                     fg
@@ -678,7 +742,9 @@ impl<'a> Menu<'a> {
                 if row.checked {
                     icons.push(crate::labels::CommandIcon::radio(
                         rect(px(13), mid - px(8), px(29), mid + px(8)),
-                        if self.style == Style::Filter && self.dark {
+                        if row.disabled {
+                            disabled
+                        } else if self.style == Style::Filter && self.dark {
                             0xcfcfcf
                         } else {
                             muted
@@ -686,7 +752,7 @@ impl<'a> Menu<'a> {
                     ));
                 }
                 let bounds = rect(px(gutter), mid - px(8), px(gutter + 16), mid + px(8));
-                if let Some(symbol) = image
+                if let Some(icon) = image
                     .0
                     .is_invalid()
                     .then(|| {
@@ -700,7 +766,7 @@ impl<'a> Menu<'a> {
                     })
                     .flatten()
                 {
-                    icons.push(symbol);
+                    icons.push(symbol(icon));
                 } else if image.0.is_invalid() && !command {
                     labels.push(
                         crate::labels::Label::new(bounds, &row.icon, color, px(16), false).symbol(),
@@ -714,16 +780,13 @@ impl<'a> Menu<'a> {
                         DT_LEFT,
                     );
                 } else {
-                    let _ = DrawIconEx(
+                    let top = (r.top + r.bottom) / 2 - px(8);
+                    paint_image(
                         dc,
-                        px(gutter),
-                        (r.top + r.bottom) / 2 - px(8),
                         image.0,
-                        px(16),
-                        px(16),
-                        0,
-                        None,
-                        DI_NORMAL,
+                        rect(px(gutter), top, px(gutter + 16), top + px(16)),
+                        row.disabled,
+                        disabled,
                     );
                 }
                 {
@@ -827,6 +890,38 @@ impl<'a> Menu<'a> {
     }
 }
 
+unsafe fn paint_image(dc: HDC, icon: HICON, bounds: RECT, disabled: bool, muted: u32) {
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    if disabled {
+        SetDCBrushColor(dc, COLORREF(muted));
+        let _ = DrawStateW(
+            dc,
+            Some(HBRUSH(GetStockObject(DC_BRUSH).0)),
+            None,
+            LPARAM(icon.0 as isize),
+            WPARAM(0),
+            bounds.left,
+            bounds.top,
+            width,
+            height,
+            DST_ICON | DSS_MONO,
+        );
+    } else {
+        let _ = DrawIconEx(
+            dc,
+            bounds.left,
+            bounds.top,
+            icon,
+            width,
+            height,
+            0,
+            None,
+            DI_NORMAL,
+        );
+    }
+}
+
 unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Menu<'_>;
     let Some(menu) = ptr.as_ref() else {
@@ -863,8 +958,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_LBUTTONUP | WM_RBUTTONUP => {
             if let Some(i) = menu.pressed.take() {
                 if menu.hit(l) == Some(i) {
-                    menu.chosen.set(Some(i));
-                    menu.done.set(true);
+                    menu.choose(i);
                 }
                 let _ = InvalidateRect(Some(h), None, false);
             }
@@ -966,7 +1060,10 @@ impl<'a> Panel<'a> {
     }
 
     unsafe fn submenu(&self, index: usize, work: RECT, keyboard: bool) -> Option<Self> {
-        let item = &self.menu.items[index];
+        let item = self.menu.items.get(index)?;
+        if item.row.disabled || !self.menu.visible().contains(&index) {
+            return None;
+        }
         let rows = &item.row.children;
         if rows.is_empty() {
             return None;
@@ -1040,8 +1137,7 @@ impl<'a> Panel<'a> {
             - if style == Style::Context { 0 } else { inset })
         .clamp(work.top, (work.bottom - menu.height).max(work.top));
         if keyboard {
-            menu.hot.set(Some(0));
-            menu.keyboard.set(true);
+            menu.key(VK_HOME);
         }
         Self::open(self.h, menu, x, y, Some(false))
     }
@@ -1050,6 +1146,7 @@ impl<'a> Panel<'a> {
         self.menu
             .chosen
             .get()
+            .filter(|&i| self.menu.enabled(i))
             .map(|i| self.menu.items[i].row.id.clone())
     }
 }
@@ -1299,7 +1396,10 @@ unsafe fn show_at(
                 for other in stack.iter().filter(|q| q.h != msg.hwnd) {
                     other.menu.pressed.set(None);
                 }
-                if msg.message == WM_MOUSEMOVE && hit.is_none() && level + 1 < stack.len() {
+                if msg.message == WM_MOUSEMOVE
+                    && panel.menu.hit_item(msg.lParam).is_none()
+                    && level + 1 < stack.len()
+                {
                     continue;
                 }
                 if hit != panel.menu.hot.get()
@@ -1331,6 +1431,11 @@ unsafe fn show_at(
             let Some(index) = menu.chosen.get() else {
                 break;
             };
+            if !menu.enabled(index) {
+                menu.done.set(false);
+                menu.chosen.set(None);
+                continue;
+            }
             if menu.items[index].row.children.is_empty() {
                 choice = panel.choice();
                 break;
@@ -1351,3 +1456,6 @@ unsafe fn show_at(
     while stack.pop().is_some() {}
     choice
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
