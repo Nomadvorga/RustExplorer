@@ -5,12 +5,273 @@ use windows::{
 };
 
 const KEY: windows::core::PCWSTR = w!("Software\\RustExplorer\\FolderViews");
+const COLUMN_KEY: windows::core::PCWSTR = w!("Software\\RustExplorer\\FolderColumns");
 const MAX_VIEWS: usize = 1024;
+const MAX_COLUMNS: usize = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
     pub mode: i32,
     pub size: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Column {
+    Name,
+    Status,
+    DateModified,
+    Type,
+    Size,
+    Tags,
+    TrackNumber,
+    Title,
+    Artists,
+    Album,
+    Length,
+    DateCreated,
+    Authors,
+    Categories,
+}
+
+impl Column {
+    pub const ALL: [Self; MAX_COLUMNS] = [
+        Self::Name,
+        Self::Status,
+        Self::DateModified,
+        Self::Type,
+        Self::Size,
+        Self::Tags,
+        Self::TrackNumber,
+        Self::Title,
+        Self::Artists,
+        Self::Album,
+        Self::Length,
+        Self::DateCreated,
+        Self::Authors,
+        Self::Categories,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Имя",
+            Self::Status => "Состояние",
+            Self::DateModified => "Дата изменения",
+            Self::Type => "Тип",
+            Self::Size => "Размер",
+            Self::Tags => "Теги",
+            Self::TrackNumber => "Номер дорожки",
+            Self::Title => "Название",
+            Self::Artists => "Исполнители",
+            Self::Album => "Альбом",
+            Self::Length => "Длина",
+            Self::DateCreated => "Дата создания",
+            Self::Authors => "Авторы",
+            Self::Categories => "Категории",
+        }
+    }
+
+    pub fn default_width(self) -> u16 {
+        match self {
+            Self::Name => 280,
+            Self::Status => 110,
+            Self::DateModified => 160,
+            Self::Type => 130,
+            Self::Size => 100,
+            Self::Tags => 160,
+            Self::TrackNumber => 90,
+            Self::Title => 170,
+            Self::Artists => 175,
+            Self::Album => 160,
+            Self::Length => 100,
+            Self::DateCreated => 160,
+            Self::Authors => 150,
+            Self::Categories => 150,
+        }
+    }
+
+    pub(crate) fn from_id(value: u8) -> Option<Self> {
+        Self::ALL.get(value as usize).copied()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnSetting {
+    pub column: Column,
+    pub width: u16,
+    pub visible: bool,
+}
+
+fn column(column: Column, width: u16) -> ColumnSetting {
+    ColumnSetting {
+        column,
+        width,
+        visible: true,
+    }
+}
+
+pub fn default_columns(category: Option<&str>) -> Vec<ColumnSetting> {
+    let columns = match category {
+        Some("documents") => vec![
+            column(Column::Name, 280),
+            column(Column::Status, 110),
+            column(Column::DateModified, 160),
+            column(Column::Type, 130),
+            column(Column::Size, 100),
+        ],
+        Some("pictures") => vec![
+            column(Column::Name, 260),
+            column(Column::DateModified, 150),
+            column(Column::Type, 130),
+            column(Column::Size, 100),
+            column(Column::Tags, 160),
+        ],
+        Some("music") => vec![
+            column(Column::Name, 200),
+            column(Column::TrackNumber, 90),
+            column(Column::Title, 170),
+            column(Column::Artists, 175),
+            column(Column::Album, 160),
+        ],
+        Some("videos") => vec![
+            column(Column::Name, 260),
+            column(Column::DateModified, 150),
+            column(Column::Type, 125),
+            column(Column::Size, 100),
+            column(Column::Length, 100),
+        ],
+        _ => vec![
+            column(Column::Name, 360),
+            column(Column::DateModified, 170),
+            column(Column::Type, 135),
+            column(Column::Size, 120),
+        ],
+    };
+    columns
+}
+
+fn valid_columns(columns: &[ColumnSetting]) -> bool {
+    !columns.is_empty()
+        && columns.len() <= MAX_COLUMNS
+        && columns
+            .iter()
+            .any(|c| c.column == Column::Name && c.visible)
+        && columns.iter().all(|c| (48..=1200).contains(&c.width))
+        && columns
+            .iter()
+            .map(|c| c.column)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == columns.len()
+}
+
+fn encode_columns(path: &str, columns: &[ColumnSetting]) -> Vec<u8> {
+    let mut bytes = b"RECOL001".to_vec();
+    bytes.extend((columns.len() as u16).to_le_bytes());
+    for column in columns {
+        bytes.push(column.column as u8);
+        bytes.extend(column.width.to_le_bytes());
+        bytes.push(column.visible as u8);
+    }
+    for unit in path.encode_utf16() {
+        bytes.extend(unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_columns(path: &str, bytes: &[u8]) -> Option<Vec<ColumnSetting>> {
+    if bytes.len() < 10 || bytes.len() % 2 != 0 || &bytes[..8] != b"RECOL001" {
+        return None;
+    }
+    let count = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as usize;
+    if count == 0 || count > MAX_COLUMNS {
+        return None;
+    }
+    let text_at = 10 + count * 4;
+    if text_at > bytes.len() {
+        return None;
+    }
+    let stored = String::from_utf16(
+        &bytes[text_at..]
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect::<Vec<_>>(),
+    )
+    .ok()?;
+    if stored != path {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(count);
+    for data in bytes[10..text_at].chunks_exact(4) {
+        columns.push(ColumnSetting {
+            column: Column::from_id(data[0])?,
+            width: u16::from_le_bytes(data[1..3].try_into().ok()?),
+            visible: match data[3] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        });
+    }
+    valid_columns(&columns).then_some(columns)
+}
+
+pub fn load_columns(path: &str) -> Vec<ColumnSetting> {
+    let path = normalized(path);
+    let name = HSTRING::from(value_name(&path));
+    unsafe {
+        let mut size = 0;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            COLUMN_KEY,
+            &name,
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&mut size),
+        ) == ERROR_SUCCESS
+            && (10..=65536).contains(&size)
+        {
+            let mut bytes = vec![0; size as usize];
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                COLUMN_KEY,
+                &name,
+                RRF_RT_REG_BINARY,
+                None,
+                Some(bytes.as_mut_ptr().cast()),
+                Some(&mut size),
+            ) == ERROR_SUCCESS
+            {
+                bytes.truncate(size as usize);
+                if let Some(columns) = decode_columns(&path, &bytes) {
+                    return columns;
+                }
+            }
+        }
+    }
+    default_columns(crate::location::folder_category(&path))
+}
+
+pub fn save_columns(path: &str, columns: &[ColumnSetting]) {
+    if path.is_empty() || path.len() > 30000 || !valid_columns(columns) {
+        return;
+    }
+    let path = normalized(path);
+    let name = HSTRING::from(value_name(&path));
+    unsafe {
+        let mut key = HKEY::default();
+        if RegCreateKeyW(HKEY_CURRENT_USER, COLUMN_KEY, &mut key) == ERROR_SUCCESS {
+            let _ = RegSetValueExW(
+                key,
+                &name,
+                None,
+                REG_BINARY,
+                Some(&encode_columns(&path, columns)),
+            );
+            RegCloseKey(key);
+        }
+    }
 }
 
 // Measured with Explorer's IFolderView2 on Windows 11 build 26340. These are
@@ -499,5 +760,98 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn detail_profiles_keep_order_visibility_and_path_scope() {
+        let path = normalized("C:/Photos/Пример");
+        let mut columns = default_columns(Some("pictures"));
+        columns[1].visible = false;
+        columns[0].width = 512;
+        let bytes = encode_columns(&path, &columns);
+        assert_eq!(decode_columns(&path, &bytes), Some(columns.clone()));
+        assert_eq!(
+            decode_columns(&normalized("C:/Photos/Другая"), &bytes),
+            None
+        );
+        assert!(valid_columns(&columns));
+        assert!(!valid_columns(&[ColumnSetting {
+            column: Column::Name,
+            width: 47,
+            visible: true,
+        }]));
+        assert!(!valid_columns(&[
+            ColumnSetting {
+                column: Column::Name,
+                width: 100,
+                visible: true,
+            },
+            ColumnSetting {
+                column: Column::Name,
+                width: 100,
+                visible: true,
+            },
+        ]));
+    }
+
+    #[test]
+    fn category_defaults_match_explorer_folder_templates() {
+        for (category, expected) in [
+            (
+                "documents",
+                &[
+                    Column::Name,
+                    Column::Status,
+                    Column::DateModified,
+                    Column::Type,
+                    Column::Size,
+                ][..],
+            ),
+            (
+                "pictures",
+                &[
+                    Column::Name,
+                    Column::DateModified,
+                    Column::Type,
+                    Column::Size,
+                    Column::Tags,
+                ][..],
+            ),
+            (
+                "music",
+                &[
+                    Column::Name,
+                    Column::TrackNumber,
+                    Column::Title,
+                    Column::Artists,
+                    Column::Album,
+                ][..],
+            ),
+            (
+                "videos",
+                &[
+                    Column::Name,
+                    Column::DateModified,
+                    Column::Type,
+                    Column::Size,
+                    Column::Length,
+                ][..],
+            ),
+            (
+                "downloads",
+                &[
+                    Column::Name,
+                    Column::DateModified,
+                    Column::Type,
+                    Column::Size,
+                ][..],
+            ),
+        ] {
+            let actual: Vec<_> = default_columns(Some(category))
+                .into_iter()
+                .map(|column| column.column)
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }

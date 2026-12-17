@@ -75,10 +75,11 @@ function Toggle-Row([string]$title){
  $page=Page-Ui 1
  $tree=@([UiNative]::Children($page)|Where-Object {[UiNative]::Class($_) -eq 'SysTreeView32'})[0]
  if(!$tree){throw 'Native options tree missing'}
- $index=switch($title){
+  $index=switch($title){
   'Показывать скрытые файлы, папки и диски' {31}
   'Не показывать скрытые файлы, папки и диски' {30}
-  'Скрывать расширения для зарегистрированных типов файлов' {28}
+   'Скрывать расширения для зарегистрированных типов файлов' {28}
+   'Выводить полный путь в заголовке окна' {10}
   'Скрывать защищенные системные файлы (рекомендуется)' {25}
   default {throw "Unknown test row: $title"}
  }
@@ -94,6 +95,24 @@ function Toggle-Row([string]$title){
  [void][OptionsNative]::SendMessageW($tree,4363,9,$rows[$index])
  [void][OptionsNative]::SendMessageW($tree,4372,0,$rows[$index])
  [UiNative]::FocusControl($tree);Key-Ui 32 @() $sheet
+}
+function Start-Default-Ui {
+ $run=Start-Process $env:RE_EXE -PassThru
+ $runs.Add($run)
+ $script:newWindow=[intptr]::Zero
+ [void](Assert-Ui (Wait-Ui {$script:newWindow=[UiNative]::Frame('RustExplorerFrame',$null,$run.Id);$newWindow -ne [intptr]::Zero}) 'owned-default-window' "pid=$($run.Id)")
+ $windows.Add($newWindow)
+ [void][UiNative]::MoveWindow($newWindow,0,0,1200,800,$true)
+ [UiNative]::Activate($newWindow)
+ $newWindow
+}
+function Set-Startup([int]$value) {
+ $page=Page-Ui 0
+ $combo=[OptionsNative]::GetDlgItem($page,30108)
+ if($combo -eq [intptr]::Zero){throw 'Startup selector missing'}
+ [void][OptionsNative]::SendMessageW($combo,334,$value,0) # CB_SETCURSEL
+ [void][UiNative]::PostMessage($page,273,[intptr]((1 -shl 16) -bor 30108),$combo) # CBN_SELCHANGE
+ Pause-Ui
 }
 function Apply-Ui {
  [void][UiNative]::PostMessage($sheet,273,12321,0)
@@ -266,6 +285,29 @@ try {
     Assert-Ui (Wait-Ui {Item-Ui 'renamed-match'}) 'scrollbar-release-applies-pending-label-policy'
     Assert-Ui (Selected-Ui 'renamed-match') 'scrollbar-release-restores-selection-by-path'
     [UiNative]::Capture($h,"$out/scrollbar-options-released.png",$false)
+    $opened=@(Open-Options);$sheet=[intptr]$opened[-1]
+    Toggle-Row 'Выводить полный путь в заголовке окна'
+    Apply-Ui;Close-Options
+    Assert-Ui ([UiNative]::Title($h).StartsWith($fixture,[StringComparison]::OrdinalIgnoreCase)) 'full-path-caption-after-apply' ([UiNative]::Title($h))
+    Navigate-Ui (Join-Path $fixture 'visible-dir')
+    Assert-Ui (Wait-Ui {[UiNative]::Title($h).StartsWith((Join-Path $fixture 'visible-dir'),[StringComparison]::OrdinalIgnoreCase)}) 'full-path-caption-after-navigation' ([UiNative]::Title($h))
+    $opened=@(Open-Options);$sheet=[intptr]$opened[-1]
+    Set-Startup 2
+    Apply-Ui;Close-Options
+    $downloads=[IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'Downloads'))
+    $shellApp=New-Object -ComObject Shell.Application
+    $downloadsName=$shellApp.NameSpace($downloads).Self.Name
+    if(!$downloadsName){throw 'Shell did not provide the localized Downloads name'}
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shellApp)
+    Key-Ui 84 @(17)
+    $downloadsCaption="$downloadsName — RustExplorer"
+    Assert-Ui (Wait-Ui {[UiNative]::Title($h) -eq $downloadsCaption}) 'new-tab-uses-startup-downloads' ([UiNative]::Title($h))
+    $defaultWindow=Start-Default-Ui
+    $previous=$h;$h=$defaultWindow
+    Assert-Ui (Wait-Ui {[UiNative]::Title($h) -eq $downloadsCaption}) 'no-argument-launch-uses-startup-downloads' ([UiNative]::Title($h))
+    $h=$previous
+    $explicitWindow=@(Start-Ui);$explicit=[intptr]$explicitWindow[-1]
+    Assert-Ui (Wait-Ui {[UiNative]::Title($explicit).StartsWith($fixture,[StringComparison]::OrdinalIgnoreCase)}) 'explicit-launch-target-overrides-startup' ([UiNative]::Title($explicit))
 }finally{
  foreach($window in $windows){if([UiNative]::IsWindow($window)){try{[UiNative]::ResetKeys($window)}catch{};foreach($popup in [UiNative]::Popups($window)){[void][UiNative]::PostMessage($popup,16,0,0)};[void][UiNative]::PostMessage($window,16,0,0)}}
  foreach($run in $runs){if(!$run.WaitForExit(3000)){$run.Kill()}}

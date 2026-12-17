@@ -4,6 +4,8 @@ use super::*;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
@@ -17,6 +19,243 @@ pub(crate) mod undo;
 pub mod view;
 pub const COMMAND: u32 = WM_APP + 50;
 thread_local! { static COMMANDS: RefCell<std::collections::VecDeque<(String, POINT)>> = RefCell::new(Default::default()); }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileFilter {
+    column: folder_view::Column,
+    value: String,
+}
+
+fn local_date(value: u64) -> Option<(u16, u16, u16, u16)> {
+    if value == 0 {
+        return None;
+    }
+    use windows::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        Storage::FileSystem::FileTimeToLocalFileTime,
+        System::Time::FileTimeToSystemTime,
+    };
+    let utc = FILETIME {
+        dwLowDateTime: value as u32,
+        dwHighDateTime: (value >> 32) as u32,
+    };
+    let mut local_file = FILETIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToLocalFileTime(&utc, &mut local_file).ok()?;
+        FileTimeToSystemTime(&local_file, &mut local).ok()?;
+    }
+    Some((local.wYear, local.wMonth, local.wDay, local.wDayOfWeek))
+}
+
+fn civil_day((year, month, day, _): (u16, u16, u16, u16)) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day = i64::from(day);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+}
+
+fn date_bucket(value: u64, today: (u16, u16, u16, u16)) -> &'static str {
+    let Some(date) = local_date(value) else {
+        return "none";
+    };
+    let day = civil_day(date);
+    let now = civil_day(today);
+    if day == now {
+        return "today";
+    }
+    if day == now - 1 {
+        return "yesterday";
+    }
+    let current_week = now - i64::from(today.3);
+    let previous_week = current_week - 7;
+    if day >= current_week {
+        return "earlier-week";
+    }
+    if day >= previous_week {
+        return "last-week";
+    }
+    if date.0 == today.0 && date.1 == today.1 {
+        return "earlier-month";
+    }
+    let previous_month = if today.1 == 1 {
+        (today.0 - 1, 12)
+    } else {
+        (today.0, today.1 - 1)
+    };
+    if (date.0, date.1) == previous_month {
+        return "last-month";
+    }
+    if date.0 == today.0 {
+        return "earlier-year";
+    }
+    if date.0 + 1 == today.0 {
+        return "last-year";
+    }
+    "long-time-ago"
+}
+
+pub(crate) fn modified_group(entry: &model::Entry) -> (&'static str, &'static str) {
+    let bucket = date_bucket(entry.modified, current_local_date());
+    let label = match bucket {
+        "none" => "Нет данных",
+        "today" => "Сегодня",
+        "yesterday" => "Вчера",
+        "earlier-week" => "Ранее на этой неделе",
+        "last-week" => "На прошлой неделе",
+        "earlier-month" => "Ранее в этом месяце",
+        "last-month" => "В прошлом месяце",
+        "earlier-year" => "Ранее в этом году",
+        "last-year" => "В прошлом году",
+        _ => "Давным-давно",
+    };
+    (bucket, label)
+}
+
+fn current_local_date() -> (u16, u16, u16, u16) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().saturating_add(11_644_473_600) * 10_000_000)
+        .unwrap_or(0);
+    local_date(now).unwrap_or((1970, 1, 1, 4))
+}
+
+fn size_bucket(entry: &model::Entry) -> &'static str {
+    if entry.is_dir {
+        return "none";
+    }
+    let value = entry.size;
+    match value {
+        0 => "empty",
+        1..=16_383 => "tiny",
+        16_384..=1_048_575 => "small",
+        1_048_576..=134_217_727 => "medium",
+        134_217_728..=1_073_741_823 => "large",
+        1_073_741_824..=4_294_967_295 => "huge",
+        _ => "gigantic",
+    }
+}
+
+fn type_value(entry: &model::Entry) -> String {
+    if !entry.metadata.type_text.is_empty() {
+        entry.metadata.type_text.trim().to_lowercase()
+    } else {
+        view::kind(entry).to_lowercase()
+    }
+}
+
+fn metadata_value(entry: &model::Entry, column: folder_view::Column) -> &str {
+    match column {
+        folder_view::Column::Status => &entry.metadata.status,
+        folder_view::Column::Tags => &entry.metadata.tags,
+        folder_view::Column::Title => &entry.metadata.title,
+        folder_view::Column::Artists => &entry.metadata.artists,
+        folder_view::Column::Album => &entry.metadata.album,
+        folder_view::Column::Authors => &entry.metadata.authors,
+        folder_view::Column::Categories => &entry.metadata.categories,
+        _ => "",
+    }
+}
+
+fn matches_filter(entry: &model::Entry, filter: &FileFilter) -> bool {
+    match filter.column {
+        folder_view::Column::Type => type_value(entry) == filter.value,
+        folder_view::Column::Size => size_bucket(entry) == filter.value,
+        folder_view::Column::DateModified => {
+            date_bucket(entry.modified, current_local_date()) == filter.value
+        }
+        folder_view::Column::DateCreated => {
+            date_bucket(entry.created, current_local_date()) == filter.value
+        }
+        _ => {
+            let value = metadata_value(entry, filter.column);
+            match filter.value.as_str() {
+                "present" => !value.is_empty(),
+                "none" => value.is_empty(),
+                expected => value.to_lowercase().contains(expected),
+            }
+        }
+    }
+}
+
+fn filter_options(entries: &[model::Entry], column: folder_view::Column) -> Vec<(String, String)> {
+    let mut values = BTreeSet::new();
+    match column {
+        folder_view::Column::Type => {
+            for entry in entries {
+                values.insert(type_value(entry));
+            }
+        }
+        folder_view::Column::Size => {
+            values.extend(
+                [
+                    "none", "empty", "tiny", "small", "medium", "large", "huge", "gigantic",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+        folder_view::Column::DateModified | folder_view::Column::DateCreated => {
+            let today = current_local_date();
+            for entry in entries {
+                let timestamp = if column == folder_view::Column::DateModified {
+                    entry.modified
+                } else {
+                    entry.created
+                };
+                values.insert(date_bucket(timestamp, today).to_owned());
+            }
+        }
+        _ => {
+            values.insert("present".into());
+            values.insert("none".into());
+            for entry in entries {
+                let value = metadata_value(entry, column).trim();
+                if !value.is_empty() {
+                    values.insert(value.to_lowercase());
+                }
+            }
+        }
+    }
+    values
+        .into_iter()
+        .take(64)
+        .map(|value| {
+            let label = match (column, value.as_str()) {
+                (folder_view::Column::Type, "папка с файлами") => {
+                    "Папка с файлами".into()
+                }
+                (folder_view::Column::Size, "none") => "Нет данных".into(),
+                (folder_view::Column::Size, "empty") => "Пусто (0 байт)".into(),
+                (folder_view::Column::Size, "tiny") => "Крошечные (0–16 КБ)".into(),
+                (folder_view::Column::Size, "small") => "Маленькие (16 КБ–1 МБ)".into(),
+                (folder_view::Column::Size, "medium") => "Средние (1–128 МБ)".into(),
+                (folder_view::Column::Size, "large") => "Большие (128 МБ–1 ГБ)".into(),
+                (folder_view::Column::Size, "huge") => "Огромные (1–4 ГБ)".into(),
+                (folder_view::Column::Size, "gigantic") => "Гигантские (более 4 ГБ)".into(),
+                (_, "none") => "Нет данных".into(),
+                (_, "present") => "Есть данные".into(),
+                (_, "today") => "Сегодня".into(),
+                (_, "yesterday") => "Вчера".into(),
+                (_, "earlier-week") => "Ранее на этой неделе".into(),
+                (_, "last-week") => "На прошлой неделе".into(),
+                (_, "earlier-month") => "Ранее в этом месяце".into(),
+                (_, "last-month") => "В прошлом месяце".into(),
+                (_, "earlier-year") => "Ранее в этом году".into(),
+                (_, "last-year") => "В прошлом году".into(),
+                (_, "long-time-ago") => "Давным-давно".into(),
+                _ => value.clone(),
+            };
+            (value, label)
+        })
+        .collect()
+}
+pub(crate) fn detail_header_id(index: usize) -> usize {
+    [0, 2, 3, 4].get(index).copied().unwrap_or(0)
+}
 pub unsafe fn post_command(owner: HWND, action: &str, point: POINT) {
     COMMANDS.with(|q| q.borrow_mut().push_back((action.into(), point)));
     PostMessageW(Some(owner), COMMAND, WPARAM(0), LPARAM(0));
@@ -45,7 +284,7 @@ pub unsafe fn drop_folder(owner: HWND, mut point: POINT) -> Option<PathBuf> {
         }
         let files = a.tab().files.as_ref()?;
         let hit = a.hit(point);
-        if hit.starts_with("file:sort:") {
+        if hit.starts_with("file:sort:") || hit.starts_with("file:resize:") {
             return None;
         }
         if let Some(index) = hit
@@ -75,6 +314,8 @@ pub struct State {
     first_batch: bool,
     complete: bool,
     restore: Option<(std::collections::HashSet<PathBuf>, Option<PathBuf>)>,
+    filter: Option<FileFilter>,
+    filter_source: Option<Arc<Vec<model::Entry>>>,
 }
 
 pub fn supports(path: &str) -> bool {
@@ -90,17 +331,18 @@ pub fn title(path: &str) -> String {
 }
 
 pub fn crumbs(path: &str) -> Vec<(String, String)> {
-    let mut current = PathBuf::new();
-    let mut result = Vec::new();
-    for part in Path::new(path).components() {
-        current.push(part);
-        if matches!(part, std::path::Component::Prefix(_)) {
-            continue;
+    if path.starts_with(r"\\") {
+        let mut current = PathBuf::new();
+        let mut result = Vec::new();
+        for part in Path::new(path).components() {
+            current.push(part);
+            let value = current.to_string_lossy().into_owned();
+            result.push((title(&value), value));
         }
-        let value = current.to_string_lossy().into_owned();
-        result.push((title(&value), value));
+        result
+    } else {
+        crate::location::crumbs(path, &title(path))
     }
-    result
 }
 
 impl State {
@@ -113,11 +355,18 @@ impl State {
         let mut page = view::Page::default();
         page.set_owner(owner);
         page.set_settings(settings);
+        let downloads_root =
+            !search && location::folder_category(&root.to_string_lossy()) == Some("downloads");
+        if downloads_root {
+            model.set_sort(model::SortKey::Modified, true);
+            page.set_grouped(true);
+        }
         if let Some(setting) = folder_view::load(&root.to_string_lossy()) {
             if setting.mode > 0 {
                 page.set_mode(setting.mode, setting.size);
             }
         }
+        page.set_details_columns(folder_view::load_columns(&root.to_string_lossy()));
         if search {
             model.begin_search(root, owner);
         } else {
@@ -132,6 +381,8 @@ impl State {
             first_batch: true,
             complete: false,
             restore: None,
+            filter: None,
+            filter_source: None,
         }
     }
     pub fn apply_settings(&mut self, owner: HWND, settings: options::Settings, search: bool) {
@@ -149,6 +400,8 @@ impl State {
         let root = self.model.root().to_path_buf();
         self.model.set_settings(settings);
         self.page.set_settings(settings);
+        self.filter = None;
+        self.filter_source = None;
         if search {
             self.model.begin_search(root, owner);
         } else {
@@ -181,9 +434,14 @@ impl State {
                     .map(|e| e.path.clone()),
             )
         });
+        if let Some(source) = self.filter_source.take() {
+            self.model.entries = source;
+        }
         if !self.model.receive() {
+            self.apply_filter_view();
             return false;
         }
+        self.apply_filter_view();
         self.page.invalidate_layout();
         if self.first_batch && !self.model.entries.is_empty() {
             crate::diagnostics::trace(format!(
@@ -220,6 +478,37 @@ impl State {
         }
         true
     }
+
+    fn apply_filter_view(&mut self) {
+        let Some(filter) = &self.filter else {
+            if let Some(source) = self.filter_source.take() {
+                self.model.entries = source;
+            }
+            return;
+        };
+        let source = self
+            .filter_source
+            .get_or_insert_with(|| self.model.entries.clone());
+        self.model.entries = Arc::new(
+            source
+                .iter()
+                .filter(|entry| matches_filter(entry, filter))
+                .cloned()
+                .collect(),
+        );
+        self.page.selected.clear();
+        self.page.cursor = None;
+    }
+
+    fn set_filter(&mut self, filter: Option<FileFilter>) {
+        if filter.is_none() {
+            self.filter = None;
+            self.apply_filter_view();
+            return;
+        }
+        self.filter = filter;
+        self.apply_filter_view();
+    }
     fn append_search(&mut self, entries: Vec<model::Entry>, complete: bool) {
         self.input.cancel();
         let (selected, cursor) = self.restore.clone().unwrap_or_else(|| {
@@ -231,7 +520,11 @@ impl State {
                     .map(|e| e.path.clone()),
             )
         });
+        if let Some(source) = self.filter_source.take() {
+            self.model.entries = source;
+        }
         self.model.append_search(entries, complete);
+        self.apply_filter_view();
         self.page.invalidate_layout();
         if selected.is_empty() {
             self.page.selected.clear();
@@ -257,6 +550,10 @@ impl State {
                 mode: self.page.mode,
                 size: self.page.size,
             },
+        );
+        folder_view::save_columns(
+            &self.model.root().to_string_lossy(),
+            self.page.details_columns(),
         );
     }
 }
@@ -305,6 +602,8 @@ impl App {
                                 attributes: e.attributes,
                                 size: e.size,
                                 modified: e.modified,
+                                created: 0,
+                                metadata: model::Metadata::default(),
                             })
                             .collect(),
                         !pending,
@@ -405,6 +704,50 @@ impl App {
         SetCapture(self.h);
         SetTimer(Some(self.h), 12, 60, None);
         self.tick();
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+        true
+    }
+    pub unsafe fn files_begin_resize(&mut self, point: POINT) -> bool {
+        if !self.on_files() || !inside(self.body(), point) {
+            return false;
+        }
+        let Some(index) = self
+            .tabs
+            .get(self.index)
+            .and_then(|tab| tab.files.as_ref())
+            .and_then(|files| files.page.details_resize_hit(point))
+        else {
+            return false;
+        };
+        let files = self.tabs[self.index].files.as_mut().unwrap();
+        if !files.page.begin_details_resize(index, point) {
+            return false;
+        }
+        self.focus_area = FocusArea::Files;
+        self.mouse = point;
+        self.pressed = "file:resize".into();
+        SetCapture(self.h);
+        true
+    }
+    pub unsafe fn files_resize(&mut self, point: POINT) -> bool {
+        let Some(files) = self.tabs[self.index].files.as_mut() else {
+            return false;
+        };
+        if !files.page.resize_details(point) {
+            return false;
+        }
+        self.mouse = point;
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+        true
+    }
+    pub unsafe fn files_end_resize(&mut self) -> bool {
+        let Some(files) = self.tabs[self.index].files.as_mut() else {
+            return false;
+        };
+        if !files.page.end_details_resize() {
+            return false;
+        }
+        files.save();
         InvalidateRect(Some(self.h), Some(&self.body()), false);
         true
     }
@@ -545,8 +888,15 @@ impl App {
             .and_then(|n| n.parse::<usize>().ok())
         {
             if let Some(files) = &mut self.tabs[self.index].files {
-                let key = sort_key(index);
+                let key = detail_sort_key(index);
+                if key.is_none() {
+                    return;
+                }
+                let key = key.unwrap();
                 let (old, descending) = files.model.sort();
+                if key != model::SortKey::Modified {
+                    files.page.set_grouped(false);
+                }
                 files.model.set_sort(key, old == key && !descending);
                 files.page.invalidate_layout();
             }
@@ -627,7 +977,7 @@ impl App {
             if let Some((rect, _)) = self
                 .hits
                 .iter()
-                .find(|(_, id)| *id == format!("file:sort:{}", files.header))
+                .find(|(_, id)| *id == format!("file:sort:{}", detail_header_id(files.header)))
             {
                 DrawFocusRect(dc, rect);
             }
@@ -663,6 +1013,16 @@ fn sort_key(index: usize) -> model::SortKey {
     }
 }
 
+fn detail_sort_key(index: usize) -> Option<model::SortKey> {
+    match index {
+        0 => Some(model::SortKey::Name),
+        2 => Some(model::SortKey::Modified),
+        3 => Some(model::SortKey::Type),
+        4 => Some(model::SortKey::Size),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::*;
@@ -671,9 +1031,11 @@ mod path_tests {
         for path in [r"C:\Users\Тест", r"\\server\share\folder"] {
             let parts = crumbs(path);
             assert!(!parts.is_empty());
-            assert!(parts
-                .iter()
-                .all(|(_, target)| Path::new(target).is_absolute()));
+            assert!(parts.iter().all(|(_, target)| {
+                Path::new(target).is_absolute()
+                    || target.starts_with("::{")
+                    || target.starts_with("shell:")
+            }));
             assert_eq!(parts.last().unwrap().1, path);
         }
         assert!(supports(r"C:\Users"));
@@ -752,9 +1114,72 @@ mod path_tests {
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn filter_entry(size: u64, is_dir: bool) -> model::Entry {
+        model::Entry {
+            path: PathBuf::from(r"C:\filter-fixture\item.bin"),
+            name: "item.bin".into(),
+            label: "item.bin".into(),
+            is_dir,
+            attributes: 0,
+            size,
+            modified: 0,
+            created: 0,
+            metadata: model::Metadata::default(),
+        }
+    }
+
+    #[test]
+    fn details_size_filter_uses_explorer_buckets_and_folder_no_data() {
+        let cases = [
+            (filter_entry(0, false), "empty"),
+            (filter_entry(1, false), "tiny"),
+            (filter_entry(16_383, false), "tiny"),
+            (filter_entry(16_384, false), "small"),
+            (filter_entry(1_048_575, false), "small"),
+            (filter_entry(1_048_576, false), "medium"),
+            (filter_entry(134_217_727, false), "medium"),
+            (filter_entry(134_217_728, false), "large"),
+            (filter_entry(1_073_741_823, false), "large"),
+            (filter_entry(1_073_741_824, false), "huge"),
+            (filter_entry(4_294_967_295, false), "huge"),
+            (filter_entry(4_294_967_296, false), "gigantic"),
+            (filter_entry(0, true), "none"),
+        ];
+        for (entry, expected) in cases {
+            assert_eq!(size_bucket(&entry), expected);
+        }
+    }
+
+    #[test]
+    fn details_type_filter_prefers_shell_type_text_and_keeps_folder_fallback() {
+        let mut document = filter_entry(1, false);
+        document.metadata.type_text = "Текстовый документ".into();
+        assert_eq!(type_value(&document), "текстовый документ");
+        assert!(matches_filter(
+            &document,
+            &FileFilter {
+                column: folder_view::Column::Type,
+                value: "текстовый документ".into(),
+            }
+        ));
+
+        let folder = filter_entry(0, true);
+        assert_eq!(type_value(&folder), "папка с файлами");
+        let options = filter_options(&[folder], folder_view::Column::Type);
+        assert_eq!(
+            options,
+            vec![("папка с файлами".into(), "Папка с файлами".into())]
+        );
+    }
 }
 
 pub(crate) unsafe fn menu(owner: HWND, mut point: POINT, id: &str) {
+    if id.starts_with("file:sort:") || id.starts_with("file:resize:") {
+        ClientToScreen(owner, &mut point);
+        details_menu(owner, point);
+        return;
+    }
     let snapshot = with(|a| {
         if !a.on_files() {
             return None;
@@ -790,6 +1215,238 @@ pub(crate) unsafe fn menu(owner: HWND, mut point: POINT, id: &str) {
     });
 }
 
+unsafe fn details_menu(owner: HWND, point: POINT) {
+    let Some((columns, entries, dark)) = with(|a| {
+        let files = a.tab().files.as_ref()?;
+        Some((
+            files.page.details_columns().to_vec(),
+            files
+                .filter_source
+                .as_ref()
+                .unwrap_or(&files.model.entries)
+                .clone(),
+            a.dark,
+        ))
+    })
+    .flatten() else {
+        return;
+    };
+    let mut rows = Vec::with_capacity(folder_view::Column::ALL.len() + 3);
+    for column in folder_view::Column::ALL {
+        let setting = columns.iter().find(|item| item.column == column);
+        let mut item = row(&format!("column:{}", column as u8), column.label());
+        item.checked = setting.is_some_and(|item| item.visible);
+        rows.push(item);
+    }
+    rows.push(Default::default());
+    rows.push(row("columns:size", "Размерить все столбцы по содержимому"));
+    rows.push(row("columns:more", "Дополнительные параметры столбцов…"));
+    let filter_columns = [
+        folder_view::Column::Size,
+        folder_view::Column::Type,
+        folder_view::Column::DateModified,
+        folder_view::Column::DateCreated,
+        folder_view::Column::Authors,
+        folder_view::Column::Categories,
+        folder_view::Column::Tags,
+        folder_view::Column::Title,
+    ];
+    let mut filter_rows = vec![row("filter:clear", "Сбросить фильтр")];
+    for column in filter_columns {
+        let children = filter_options(&entries, column)
+            .into_iter()
+            .map(|(value, label)| row(&format!("filter:{}:{value}", column as u8), &label))
+            .collect();
+        filter_rows.push(popup::Row {
+            id: format!("filter-column:{}", column as u8),
+            title: column.label().into(),
+            submenu: true,
+            children,
+            ..Default::default()
+        });
+    }
+    rows.push(popup::Row {
+        id: "columns:filter".into(),
+        title: "Фильтр".into(),
+        submenu: true,
+        children: filter_rows,
+        ..Default::default()
+    });
+    let Some(action) = popup::toolbar(owner, point, &rows, dark, popup::Style::More) else {
+        return;
+    };
+    if action == "columns:more" {
+        details_customize(owner, point);
+        return;
+    }
+    if action == "filter:clear" || action.starts_with("filter:") {
+        details_apply_filter(&action);
+        return;
+    }
+    with(|a| {
+        let Some(files) = a.tabs[a.index].files.as_mut() else {
+            return;
+        };
+        if let Some(value) = action.strip_prefix("column:") {
+            let Ok(id) = value.parse::<u8>() else {
+                return;
+            };
+            let Some(column) = folder_view::Column::from_id(id) else {
+                return;
+            };
+            let visible = files
+                .page
+                .details_columns()
+                .iter()
+                .find(|item| item.column == column)
+                .is_some_and(|item| item.visible);
+            if column == folder_view::Column::Name && visible {
+                return;
+            }
+            let mut next = files.page.details_columns().to_vec();
+            if let Some(item) = next.iter_mut().find(|item| item.column == column) {
+                item.visible = !visible;
+            } else {
+                next.push(folder_view::ColumnSetting {
+                    column,
+                    width: column.default_width(),
+                    visible: true,
+                });
+            }
+            files.page.set_details_columns(next);
+            files.save();
+        } else if action == "columns:size" {
+            let entries = files.model.entries.clone();
+            let mut next = files.page.details_columns().to_vec();
+            for item in &mut next {
+                let value_width = entries
+                    .iter()
+                    .map(|entry| match item.column {
+                        folder_view::Column::Name => entry.label.len() as u16 * 8,
+                        folder_view::Column::DateModified => 132,
+                        folder_view::Column::Type => view::kind(&entry).len() as u16 * 8,
+                        folder_view::Column::Size => view::bytes(entry.size).len() as u16 * 8,
+                        _ => item.column.default_width() * 8,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                item.width = item
+                    .column
+                    .label()
+                    .len()
+                    .saturating_mul(8)
+                    .max(value_width as usize)
+                    .saturating_add(28)
+                    .clamp(48, 1200) as u16;
+            }
+            files.page.set_details_columns(next);
+            files.save();
+        }
+        a.redraw();
+    });
+}
+
+unsafe fn details_apply_filter(action: &str) {
+    let Some(value) = action.strip_prefix("filter:") else {
+        return;
+    };
+    let filter = if value == "clear" {
+        None
+    } else {
+        let Some((column, value)) = value.split_once(':') else {
+            return;
+        };
+        let Some(column) = column
+            .parse::<u8>()
+            .ok()
+            .and_then(folder_view::Column::from_id)
+        else {
+            return;
+        };
+        Some(FileFilter {
+            column,
+            value: value.to_owned(),
+        })
+    };
+    with(|a| {
+        let Some(files) = a.tabs[a.index].files.as_mut() else {
+            return;
+        };
+        files.set_filter(filter);
+        files.save();
+        a.redraw();
+    });
+}
+
+unsafe fn details_customize(owner: HWND, point: POINT) {
+    let Some((columns, dark)) = with(|a| {
+        let files = a.tab().files.as_ref()?;
+        Some((files.page.details_columns().to_vec(), a.dark))
+    })
+    .flatten() else {
+        return;
+    };
+    let rows: Vec<_> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, setting)| popup::Row {
+            id: format!("custom:{index}"),
+            title: format!("{}  ({} px)", setting.column.label(), setting.width),
+            submenu: true,
+            children: vec![
+                row(&format!("custom:{index}:up"), "Переместить выше"),
+                row(&format!("custom:{index}:down"), "Переместить ниже"),
+                row(&format!("custom:{index}:wider"), "Увеличить ширину"),
+                row(&format!("custom:{index}:narrower"), "Уменьшить ширину"),
+                row(
+                    &format!("custom:{index}:toggle"),
+                    if setting.visible {
+                        "Скрыть столбец"
+                    } else {
+                        "Показать столбец"
+                    },
+                ),
+            ],
+            ..Default::default()
+        })
+        .collect();
+    let Some(action) = popup::toolbar(owner, point, &rows, dark, popup::Style::More) else {
+        return;
+    };
+    let Some(value) = action.strip_prefix("custom:") else {
+        return;
+    };
+    let mut parts = value.split(':');
+    let Some(index) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+        return;
+    };
+    let Some(operation) = parts.next() else {
+        return;
+    };
+    with(|a| {
+        let Some(files) = a.tabs[a.index].files.as_mut() else {
+            return;
+        };
+        let mut next = files.page.details_columns().to_vec();
+        if index >= next.len() {
+            return;
+        }
+        match operation {
+            "up" if index > 0 => next.swap(index, index - 1),
+            "down" if index + 1 < next.len() => next.swap(index, index + 1),
+            "wider" => next[index].width = next[index].width.saturating_add(16).min(1200),
+            "narrower" => next[index].width = next[index].width.saturating_sub(16).max(48),
+            "toggle" if next[index].column != folder_view::Column::Name => {
+                next[index].visible = !next[index].visible
+            }
+            _ => return,
+        }
+        files.page.set_details_columns(next);
+        files.save();
+        a.redraw();
+    });
+}
+
 fn row(id: &str, title: &str) -> popup::Row {
     popup::Row {
         id: id.into(),
@@ -801,7 +1458,7 @@ fn row(id: &str, title: &str) -> popup::Row {
 /// Run outside an App borrow: native file operations and popups pump messages.
 pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<()> {
     crate::diagnostics::trace(format!("Files: command {action}"));
-    let Some((root, paths, dark, mode, size, sorted)) = with(|a| {
+    let Some((root, paths, dark, mode, size, sorted, grouped)) = with(|a| {
         let f = a.tab().files.as_ref()?;
         Some((
             f.model.root().to_path_buf(),
@@ -810,6 +1467,7 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
             f.page.mode,
             f.page.size,
             f.model.sort(),
+            f.page.grouped(),
         ))
     })
     .flatten() else {
@@ -847,6 +1505,11 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
                     r.checked = yes;
                     rows.push(r);
                 }
+                let mut group = row("group:modified", "Группировать по дате изменения");
+                group.checked = grouped;
+                rows.push(Default::default());
+                rows.push(group);
+                rows.push(row("group:none", "Не группировать"));
                 (popup::Style::Sort, rows)
             }
             "view" => {
@@ -901,6 +1564,7 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
         action
     };
     if action.starts_with("sort:")
+        || action.starts_with("group:")
         || action.starts_with("mode:")
         || matches!(
             action,
@@ -930,11 +1594,25 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
             if let Some(value) = action.strip_prefix("sort:") {
                 let (old, desc) = f.model.sort();
                 if let Ok(i) = value.parse::<usize>() {
-                    f.model.set_sort(sort_key(i), desc);
+                    let key = sort_key(i);
+                    if key != model::SortKey::Modified {
+                        f.page.set_grouped(false);
+                    }
+                    f.model.set_sort(key, desc);
                 } else {
+                    if old != model::SortKey::Modified {
+                        f.page.set_grouped(false);
+                    }
                     f.model.set_sort(old, value == "descending");
                 }
                 f.page.invalidate_layout();
+            } else if let Some(value) = action.strip_prefix("group:") {
+                let grouped = value == "modified";
+                f.page.set_grouped(grouped);
+                if grouped {
+                    f.model.set_sort(model::SortKey::Modified, true);
+                }
+                f.save();
             } else if matches!(action, "selectall" | "deselect" | "invert") {
                 f.restore = None;
                 f.page.selected = (0..f.model.entries.len())

@@ -61,6 +61,11 @@ pub struct Page {
     typed: String,
     typed_at: Option<Instant>,
     settings: Settings,
+    details_columns: Vec<crate::folder_view::ColumnSetting>,
+    resizing: Option<(usize, i32, u16)>,
+    grouped: bool,
+    group_starts: Vec<(usize, String)>,
+    groups_identity: (usize, usize),
 }
 impl Default for Page {
     fn default() -> Self {
@@ -101,6 +106,11 @@ impl Default for Page {
             typed: String::new(),
             typed_at: None,
             settings: Settings::default(),
+            details_columns: crate::folder_view::default_columns(None),
+            resizing: None,
+            grouped: false,
+            group_starts: Vec::new(),
+            groups_identity: (0, 0),
         }
     }
 }
@@ -118,6 +128,167 @@ impl Page {
         if layout {
             self.invalidate_layout();
         }
+    }
+    pub fn set_details_columns(&mut self, columns: Vec<crate::folder_view::ColumnSetting>) {
+        if columns.is_empty() {
+            return;
+        }
+        self.details_columns = columns;
+        self.layout_measured = None;
+    }
+    pub fn details_columns(&self) -> &[crate::folder_view::ColumnSetting] {
+        &self.details_columns
+    }
+    pub fn set_grouped(&mut self, grouped: bool) {
+        if self.grouped != grouped {
+            self.grouped = grouped;
+            self.group_starts.clear();
+            self.groups_identity = (0, 0);
+            self.layout_measured = None;
+        }
+    }
+    pub fn grouped(&self) -> bool {
+        self.grouped
+    }
+    fn update_groups(&mut self, entries: &[Entry]) {
+        let identity = (entries.as_ptr() as usize, entries.len());
+        if identity == self.groups_identity {
+            return;
+        }
+        self.groups_identity = identity;
+        if !self.grouped || self.mode != 4 {
+            if !self.group_starts.is_empty() {
+                self.group_starts.clear();
+                self.layout_measured = None;
+            }
+            return;
+        }
+        let mut next = Vec::new();
+        let mut previous = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let (key, label) = crate::files::modified_group(entry);
+            if previous != Some(key) {
+                next.push((index, label.to_owned()));
+                previous = Some(key);
+            }
+        }
+        if next != self.group_starts {
+            self.group_starts = next;
+            self.layout_measured = None;
+        }
+    }
+    fn group_pitch(&self) -> i32 {
+        self.px(26).max(1)
+    }
+    fn groups_before(&self, index: usize) -> usize {
+        self.group_starts
+            .partition_point(|(start, _)| *start <= index)
+    }
+    fn entry_top(&self, index: usize) -> f64 {
+        let row = index / self.columns.max(1);
+        self.row_top(row) + (self.groups_before(index) as i32 * self.group_pitch()) as f64
+    }
+    fn index_at_offset(&self, offset: f64) -> usize {
+        if !self.grouped || self.mode != 4 || self.count == 0 {
+            return (offset.max(0.) / self.row.max(1) as f64).floor() as usize;
+        }
+        let target = offset.max(0.);
+        let mut low = 0usize;
+        let mut high = self.count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.entry_top(middle) + self.row as f64 <= target {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low.min(self.count)
+    }
+    pub fn details_resize_hit(&self, point: POINT) -> Option<usize> {
+        if self.mode != 4 || !(self.body.top..self.content.top).contains(&point.y) {
+            return None;
+        }
+        self.detail_rects()
+            .iter()
+            .enumerate()
+            .filter(|(visible_index, (_, _, rect))| {
+                *visible_index + 1 < self.details_columns.iter().filter(|c| c.visible).count()
+                    && (point.x - rect.right).abs() <= self.px(4)
+            })
+            .map(|(_, (index, _, _))| *index)
+            .next()
+    }
+    pub fn begin_details_resize(&mut self, index: usize, point: POINT) -> bool {
+        let Some(column) = self.details_columns.get(index).copied() else {
+            return false;
+        };
+        let Some((_, _, _)) = self
+            .detail_rects()
+            .into_iter()
+            .find(|(column_index, _, _)| *column_index == index)
+        else {
+            return false;
+        };
+        if !column.visible || point.y < self.body.top || point.y >= self.content.top {
+            return false;
+        }
+        self.resizing = Some((index, point.x, column.width));
+        true
+    }
+    pub fn resize_details(&mut self, point: POINT) -> bool {
+        let Some((index, start_x, start_width)) = self.resizing else {
+            return false;
+        };
+        let width = i32::from(start_width) + point.x - start_x;
+        let width = width.clamp(self.px(48), self.px(1200)) as u16;
+        if let Some(column) = self.details_columns.get_mut(index) {
+            if column.width == width {
+                return true;
+            }
+            column.width = width;
+            self.layout_measured = None;
+        }
+        true
+    }
+    pub fn end_details_resize(&mut self) -> bool {
+        let active = self.resizing.take().is_some();
+        active
+    }
+    fn detail_rects(&self) -> Vec<(usize, crate::folder_view::Column, RECT)> {
+        let mut result = Vec::new();
+        let mut left = self.content.left;
+        let available = (self.content.right - self.content.left).max(1);
+        let total: i32 = self
+            .details_columns
+            .iter()
+            .filter(|c| c.visible)
+            .map(|c| i32::from(c.width))
+            .sum();
+        let extra = (available - total).max(0);
+        let last = self.details_columns.iter().rposition(|c| c.visible);
+        for (index, column) in self.details_columns.iter().enumerate() {
+            if !column.visible {
+                continue;
+            }
+            let mut width = i32::from(column.width);
+            if Some(index) == last {
+                width += extra;
+            }
+            let right = (left + width).min(self.content.right);
+            result.push((
+                index,
+                column.column,
+                RECT {
+                    left,
+                    top: self.body.top,
+                    right,
+                    bottom: self.content.bottom,
+                },
+            ));
+            left = right;
+        }
+        result
     }
     pub fn checkboxes(&self) -> bool {
         self.settings.enabled(Key::ItemCheckboxes)
@@ -255,6 +426,11 @@ impl Page {
                     self.row_top(rows)
                 } else {
                     rows as f64 * self.row as f64
+                        + if self.mode == 4 {
+                            self.group_starts.len() as f64 * self.group_pitch() as f64
+                        } else {
+                            0.
+                        }
                 };
                 self.limit =
                     (extent - (self.content.bottom - self.content.top).max(1) as f64).max(0.);
@@ -276,6 +452,9 @@ impl Page {
             .map_or(1, |s| s.names.value(index).max(1) as i32)
     }
     fn row_at(&self, y: f64) -> usize {
+        if self.mode == 4 && self.grouped {
+            return self.index_at_offset(y);
+        }
         if self.mode == 1 {
             if let Some(snapshot) = &self.snapshot {
                 if snapshot.columns == self.columns {
@@ -349,8 +528,13 @@ impl Page {
         } else {
             (index % self.columns, index / self.columns)
         };
+        let relative_top = if self.mode == 4 && self.grouped {
+            self.entry_top(index)
+        } else {
+            self.row_top(row)
+        };
         let top = self.content.top
-            + (self.row_top(row) - if self.mode == 3 { 0. } else { self.scroll }).round() as i32;
+            + (relative_top - if self.mode == 3 { 0. } else { self.scroll }).round() as i32;
         let left = self.content.left
             + (col as f64 * self.cell as f64 - if self.mode == 3 { self.scroll } else { 0. })
                 .round() as i32;
@@ -470,6 +654,22 @@ impl Page {
         {
             return BTreeSet::new();
         }
+        if self.mode == 4 && self.grouped {
+            let from = self.index_at_offset(f64::from(bounds.top - self.content.top));
+            let to = self
+                .index_at_offset(f64::from(bounds.bottom - 1 - self.content.top))
+                .min(self.count.saturating_sub(1));
+            return (from..=to)
+                .filter(|index| {
+                    self.item_rect(*index).is_some_and(|item| {
+                        item.right > bounds.left
+                            && item.left < bounds.right
+                            && item.bottom > bounds.top
+                            && item.top < bounds.bottom
+                    })
+                })
+                .collect();
+        }
         let from_col = ((left - self.content.left).max(0) / self.cell.max(1)) as usize;
         let to_col = ((right - self.content.left - 1).max(0) / self.cell.max(1)) as usize;
         let row_at = |y: i32| {
@@ -537,7 +737,7 @@ impl Page {
             )
         } else {
             (
-                self.row_top(index / self.columns),
+                self.entry_top(index),
                 self.item_rect(index).map_or(self.row, |r| r.bottom - r.top),
                 self.content.bottom - self.content.top,
             )
@@ -819,7 +1019,7 @@ impl Page {
         let position = if self.mode == 3 {
             (index / self.rows_per_column) as f64 * self.cell as f64
         } else {
-            self.row_top(index / self.columns)
+            self.entry_top(index)
         };
         Some((index, position - self.scroll))
     }
@@ -828,7 +1028,7 @@ impl Page {
             let position = if self.mode == 3 {
                 (index / self.rows_per_column) as f64 * self.cell as f64
             } else {
-                self.row_top(index / self.columns)
+                self.entry_top(index)
             };
             self.scroll = (position - offset).clamp(0., self.limit);
         }
@@ -947,10 +1147,15 @@ impl Page {
         self.body = body;
         self.scale = scale;
         let identity = Arc::as_ptr(entries) as usize;
+        let groups_changed = self.groups_identity != (entries.as_ptr() as usize, entries.len());
+        self.update_groups(entries);
         if self.count != entries.len() || self.entries_identity != identity {
             self.entries_identity = identity;
             self.count = entries.len();
             self.selected.retain(|i| *i < self.count);
+        }
+        if groups_changed {
+            self.layout_measured = None;
         }
         let bg = if dark { 0x191919 } else { 0xffffff };
         let fg = if dark { 0xe8e8e8 } else { 0x191919 };
@@ -984,39 +1189,33 @@ impl Page {
         self.layout();
         self.measure(entries);
         let mut hits = vec![(body, "file:background".into())];
-        let width = self.content.right - self.content.left;
-        let name_width = (width * 54 / 100).max(self.px(180)).min(width);
-        let date_width = self.px(170).min((width - name_width).max(0));
-        let type_width = self.px(135).min((width - name_width - date_width).max(0));
-        let boundaries = [
-            self.content.left,
-            self.content.left + name_width,
-            self.content.left + name_width + date_width,
-            self.content.left + name_width + date_width + type_width,
-            self.content.right,
-        ];
         if self.mode == 4 {
-            for (i, name) in ["Имя", "Дата изменения", "Тип", "Размер"]
-                .iter()
-                .enumerate()
+            let detail_rects = self.detail_rects();
+            for (visible_index, (index, column, mut rect)) in
+                detail_rects.iter().copied().enumerate()
             {
-                let rect = RECT {
-                    left: boundaries[i],
-                    top: body.top,
-                    right: boundaries[i + 1],
-                    bottom: body.top + self.px(25),
-                };
+                rect.bottom = body.top + self.px(25);
                 if inside(rect, mouse) {
                     crate::paint::fill(dc, rect, if dark { 0x292929 } else { 0xf2f2f2 }, 0);
                 }
                 draw_text(
                     dc,
                     inset(rect, self.px(12), 0),
-                    name,
+                    column.label(),
                     muted,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
-                hits.push((rect, format!("file:sort:{i}")));
+                hits.push((rect, format!("file:sort:{}", column as u8)));
+                if visible_index + 1 < detail_rects.len() {
+                    hits.push((
+                        RECT {
+                            left: rect.right - self.px(4),
+                            right: rect.right + self.px(4),
+                            ..rect
+                        },
+                        format!("file:resize:{index}"),
+                    ));
+                }
             }
             crate::paint::fill(
                 dc,
@@ -1028,6 +1227,30 @@ impl Page {
                 if dark { 0x292929 } else { 0xe5e5e5 },
                 0,
             );
+            if self.grouped {
+                for (start, label) in &self.group_starts {
+                    let top = self.content.top
+                        + (self.entry_top(*start) - self.scroll).round() as i32
+                        - self.group_pitch();
+                    let rect = RECT {
+                        left: self.content.left,
+                        top,
+                        right: self.content.right,
+                        bottom: top + self.group_pitch(),
+                    };
+                    if rect.bottom <= self.content.top || rect.top >= self.content.bottom {
+                        continue;
+                    }
+                    crate::paint::fill(dc, rect, if dark { 0x222222 } else { 0xf7f7f7 }, 0);
+                    draw_text(
+                        dc,
+                        inset(rect, self.px(12), 0),
+                        label,
+                        muted,
+                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                    );
+                }
+            }
         }
         self.visible.clear();
         let horizontal = self.mode == 3;
@@ -1044,12 +1267,23 @@ impl Page {
         };
         let first_row = if self.mode == 1 {
             self.row_at(self.scroll)
+        } else if self.mode == 4 && self.grouped {
+            self.index_at_offset(self.scroll)
         } else {
             (self.scroll / pitch as f64).floor() as usize
         };
         let rows = (extent.max(1) as usize).div_ceil(pitch as usize) + 1;
-        let end = ((first_row + rows) * per_line).min(entries.len());
-        for index in (first_row * per_line).min(entries.len())..end {
+        let start = if self.mode == 4 && self.grouped {
+            first_row.saturating_sub(1)
+        } else {
+            first_row * per_line
+        };
+        let end = if self.mode == 4 && self.grouped {
+            (first_row + rows + self.group_starts.len() + 2).min(entries.len())
+        } else {
+            ((first_row + rows) * per_line).min(entries.len())
+        };
+        for index in start.min(entries.len())..end {
             let rect = self.item_rect(index).unwrap();
             if rect.bottom > self.content.top
                 && rect.top < self.content.bottom
@@ -1168,11 +1402,14 @@ impl Page {
                     DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL,
                 );
             } else {
-                let name_right = if self.mode == 4 {
-                    boundaries[1]
-                } else {
-                    rect.right
-                };
+                let detail_rects = (self.mode == 4).then(|| self.detail_rects());
+                let name_rect = detail_rects.as_ref().and_then(|rects| {
+                    rects
+                        .iter()
+                        .find(|(_, column, _)| *column == crate::folder_view::Column::Name)
+                        .map(|(_, _, rect)| *rect)
+                });
+                let name_right = name_rect.map_or(rect.right, |r| r.right);
                 draw_text(
                     dc,
                     RECT {
@@ -1197,52 +1434,56 @@ impl Page {
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
                 if self.mode == 4 {
-                    draw_text(
-                        dc,
-                        inset(
-                            RECT {
-                                left: boundaries[1],
-                                right: boundaries[2],
-                                ..rect
-                            },
-                            self.px(12),
-                            0,
-                        ),
-                        &date(entry.modified),
-                        muted,
-                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                    draw_text(
-                        dc,
-                        inset(
-                            RECT {
-                                left: boundaries[2],
-                                right: boundaries[3],
-                                ..rect
-                            },
-                            self.px(12),
-                            0,
-                        ),
-                        &kind(entry),
-                        muted,
-                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                    if !entry.is_dir {
-                        draw_text(
-                            dc,
-                            inset(
-                                RECT {
-                                    left: boundaries[3],
-                                    right: boundaries[4],
-                                    ..rect
-                                },
-                                self.px(12),
-                                0,
-                            ),
-                            &bytes(entry.size),
-                            muted,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                        );
+                    for (_, column, header) in detail_rects.unwrap_or_default() {
+                        let value = match column {
+                            crate::folder_view::Column::Name => continue,
+                            crate::folder_view::Column::DateModified => date(entry.modified),
+                            crate::folder_view::Column::DateCreated => date(entry.created),
+                            crate::folder_view::Column::Type => kind(entry),
+                            crate::folder_view::Column::Size => {
+                                if entry.is_dir {
+                                    String::new()
+                                } else {
+                                    bytes(entry.size)
+                                }
+                            }
+                            crate::folder_view::Column::Status => entry.metadata.status.clone(),
+                            crate::folder_view::Column::Tags => entry.metadata.tags.clone(),
+                            crate::folder_view::Column::TrackNumber => {
+                                entry.metadata.track_number.clone()
+                            }
+                            crate::folder_view::Column::Title => entry.metadata.title.clone(),
+                            crate::folder_view::Column::Artists => entry.metadata.artists.clone(),
+                            crate::folder_view::Column::Album => entry.metadata.album.clone(),
+                            crate::folder_view::Column::Length => entry.metadata.length.clone(),
+                            crate::folder_view::Column::Authors => entry.metadata.authors.clone(),
+                            crate::folder_view::Column::Categories => {
+                                entry.metadata.categories.clone()
+                            }
+                        };
+                        if !value.is_empty() {
+                            draw_text(
+                                dc,
+                                inset(
+                                    RECT {
+                                        top: rect.top,
+                                        bottom: rect.bottom,
+                                        ..header
+                                    },
+                                    self.px(12),
+                                    0,
+                                ),
+                                &value,
+                                muted,
+                                if column == crate::folder_view::Column::Size {
+                                    DT_RIGHT
+                                } else {
+                                    DT_LEFT
+                                } | DT_SINGLELINE
+                                    | DT_VCENTER
+                                    | DT_END_ELLIPSIS,
+                            );
+                        }
                     }
                 } else if matches!(self.mode, 6 | 8) {
                     draw_text(
@@ -1350,7 +1591,7 @@ unsafe fn draw_text(dc: HDC, mut rect: RECT, value: &str, color: u32, flags: DRA
         flags | DT_NOPREFIX,
     );
 }
-fn kind(e: &Entry) -> String {
+pub(crate) fn kind(e: &Entry) -> String {
     if e.is_dir {
         "Папка с файлами".into()
     } else {
@@ -1360,7 +1601,7 @@ fn kind(e: &Entry) -> String {
             .unwrap_or_else(|| "Файл".into())
     }
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     if n < 1024 {
         format!("{n} Б")
     } else if n < 1024 * 1024 {
@@ -1417,6 +1658,51 @@ mod tests {
             failed: false,
         }));
         page.layout_measured = None;
+    }
+    #[test]
+    fn modified_date_groups_add_headers_without_changing_item_indices() {
+        let entry = |name: &str, modified| Entry {
+            path: std::path::PathBuf::from(format!(r"C:\Downloads\{name}")),
+            name: name.to_owned(),
+            label: name.to_owned(),
+            is_dir: false,
+            attributes: 0,
+            size: 1,
+            modified,
+            created: 0,
+            metadata: Default::default(),
+        };
+        let entries = vec![
+            entry("old-a.txt", 132_537_600_000_000_000),
+            entry("old-b.txt", 132_537_600_000_000_000),
+            entry("unknown.txt", 0),
+        ];
+        let mut page = Page::default();
+        page.body = RECT {
+            right: 1000,
+            bottom: 600,
+            ..Default::default()
+        };
+        page.count = entries.len();
+        page.set_mode(4, 16);
+        page.set_grouped(true);
+        page.update_groups(&entries);
+        page.layout();
+
+        assert_eq!(page.group_starts.len(), 2);
+        let first = page.item_rect(0).unwrap();
+        let second = page.item_rect(1).unwrap();
+        let third = page.item_rect(2).unwrap();
+        assert_eq!(first.top, page.content.top + page.group_pitch());
+        assert_eq!(second.top, first.top + page.row);
+        assert_eq!(third.top, second.top + page.row + page.group_pitch());
+        assert_eq!(page.index_at_offset(0.), 0);
+        assert_eq!(
+            page.index_at_offset(page.entry_top(0) + f64::from(page.row)),
+            1
+        );
+        assert_eq!(page.index_at_offset(page.entry_top(2)), 2);
+        assert_eq!(page.item_rect(0).map(|_| 0), Some(0));
     }
     #[test]
     fn compact_rows_fit_icons_and_checkboxes_and_restore_standard_geometry() {
@@ -1656,6 +1942,8 @@ mod tests {
                         attributes: 0,
                         size: 0,
                         modified: 0,
+                        created: 0,
+                        metadata: Default::default(),
                     })
                     .collect(),
             );
@@ -1896,6 +2184,8 @@ mod tests {
                 attributes: 0,
                 size: 0,
                 modified: 0,
+                created: 0,
+                metadata: Default::default(),
             })
             .collect();
         let mut page = Page::default();

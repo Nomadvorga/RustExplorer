@@ -91,7 +91,8 @@ impl App {
                     VK_LEFT => file.header = (file.header + 3) % 4,
                     VK_RIGHT => file.header = (file.header + 1) % 4,
                     VK_SPACE | VK_RETURN => {
-                        let id = format!("file:sort:{}", file.header);
+                        let id =
+                            format!("file:sort:{}", crate::files::detail_header_id(file.header));
                         self.files_action(&id);
                     }
                     VK_ESCAPE => self.focus_area(Files),

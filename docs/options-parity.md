@@ -2,7 +2,7 @@
 
 This work integrates the app-owned General / View / Search property sheet into RustExplorer. Both More > Options routes use it: custom filesystem/search tabs and the Shell-hosted namespace route. The original integration was based on v0.1.4.3 (`9143c2a`); the combined implementation preserves v0.1.4.7 asynchronous geometry and native left/right OLE transfers.
 
-Seven preferences are enabled: hidden items, protected hidden items, registered filename extensions, recursive search through system folders, compact density, item selection checkboxes, and icons instead of thumbnails. The other nine persisted keys remain disabled because their host behavior is incomplete. The three presentation preferences are released separately from the four-preference base integration.
+Nine preferences are enabled: startup location, hidden items, protected hidden items, registered filename extensions, compact density, item selection checkboxes, icons instead of thumbnails, full-path titles, and recursive search through system folders. The other seven persisted keys remain disabled because their host behavior is incomplete.
 
 ## Behavior and scope
 
@@ -18,11 +18,17 @@ Filesystem breadcrumb children and sidebar descendants use the same visibility p
 
 Home and Gallery filter filesystem items returned by their Shell collection providers and compute app extension labels on their collection workers. Apply disconnects the previous collection generation and requests a new one while retaining the last snapshot for path/scroll restoration. These providers still decide which items belong to their collections; the app cannot reveal an item the provider does not return. Arbitrary virtual namespace views retain Windows' own visibility and filename presentation. The dialog identifies its filesystem/search scope. Full Home/Gallery and virtual-provider parity is not claimed.
 
+## Details columns and physical filters
+
+Physical folders use an app-owned Details header while virtual Shell spaces retain Windows' own view. The header supports the Name, Status, Date modified, Type, Size, Tags, Track number, Title, Artists, Album, Length, Date created, Authors and Categories properties. A header context menu can toggle columns, resize all columns to content, and open the column customization submenu for order, width and visibility changes. Profiles are stored independently from the existing per-folder view/zoom record; an exact folder profile overrides the inherited Documents, Downloads, Pictures, Music or Videos template.
+
+The physical list provides dynamic Type values from `System.ItemTypeText`, size ranges including no data, empty, tiny, small, medium, large, huge and gigantic, local-date buckets for modified/created dates, and metadata filtering for Authors, Categories, Tags and Title. Shell property reads run asynchronously on a COM worker with a bounded process cache. Metadata can appear after the initial rows; a filter is reapplied when a property batch arrives. Downloads and descendants default to descending modified-date sorting with visible local date group headers; group expansion state and grouping by other properties are not persisted. Native Shell lists continue to own their native columns, filters and full grouping.
+
 ## Enabled / remaining matrix
 
 | Key | Restore Defaults | Application status | Remaining work or scope |
 | --- | --- | --- | --- |
-| `Startup` | Home | Disabled | Honor in launches, new default tabs and new windows; explicit targets must win. |
+| `Startup` | Home | **Enabled** | Launches without an argument and new tabs use Home, This PC or Downloads. Explicit launch targets and the current path passed to a new window take priority. |
 | `NewWindow` | Reuse window | Disabled | Ordinary folder activation must respect it without overriding explicit tab/window commands. |
 | `SingleClick` | Double-click | Disabled | Complete hover selection, dwell, cursor, release activation, double-click suppression and keyboard behavior. |
 | `UnderlineHover` | Hover only | Disabled | Depends on complete single-click behavior and label rendering. |
@@ -32,7 +38,7 @@ Home and Gallery filter filesystem items returned by their Shell collection prov
 | `Compact` | Off | **Enabled** | Denser Details/List/Small icons in filesystem/search tabs. Item heights and row pitches at 96 DPI follow a paired native measurement; checkboxes, other DPI, interpolated icon sizes and navigation density have narrower scope. |
 | `ItemCheckboxes` | Off | **Enabled** | Visible checkboxes in all custom filesystem/search modes, pointer/Space/Ctrl/Shift selection, captured cancellation and UIA checkbox children with Toggle. Home/Gallery selection controls and virtual views retain their existing behavior. |
 | `IconsOnly` | Off | **Enabled** | Filesystem/search, Home and Gallery image workers/cache generations. Cached and late thumbnails are retired; new work requests only icons. The explicit Preview pane remains independent. |
-| `FullPathTitle` | Off | Disabled | Update native title on navigation/Apply with sensible namespace labels. |
+| `FullPathTitle` | Off | **Enabled** | Physical folders use their full path except the localized roots of Documents, Downloads, Pictures, Music and Videos, which keep their Shell display names. Home, Gallery, This PC, search and other virtual locations also retain meaningful captions. Entering a known folder uses its full path. Apply, navigation, tab switching and completed Shell navigation refresh the title. |
 | `StatusBar` | On | Disabled | Integrate viewport/chrome layout, painting and accessibility. |
 | `ColorFiles` | Off | Disabled | Render NTFS attribute colors with selection/high-contrast precedence. |
 | `InfoTips` | On | Disabled | Gate item tooltip creation, pending results and dismissal across supported views. |

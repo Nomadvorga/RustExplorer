@@ -64,6 +64,8 @@ pub fn capabilities() -> Capabilities {
         Key::Compact,
         Key::ItemCheckboxes,
         Key::IconsOnly,
+        Key::Startup,
+        Key::FullPathTitle,
     ])
 }
 
@@ -128,6 +130,7 @@ impl App {
         }
         self.settings = settings;
         *SNAPSHOT.write().unwrap_or_else(|e| e.into_inner()) = settings;
+        self.caption();
         let visibility = [Key::ShowHidden, Key::ShowProtected]
             .iter()
             .any(|k| before.value(*k) != settings.value(*k));

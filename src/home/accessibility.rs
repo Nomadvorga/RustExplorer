@@ -234,7 +234,10 @@ impl Node_Impl {
                 }
                 if let Key::Column(index) = &key {
                     if action == Action::Invoke {
-                        a.files_action(&format!("file:sort:{index}"));
+                        a.files_action(&format!(
+                            "file:sort:{}",
+                            crate::files::detail_header_id(*index)
+                        ));
                     } else if action == Action::Focus {
                         a.tabs[a.index].files.as_mut().unwrap().header = *index;
                         a.focus_area = FocusArea::Header;

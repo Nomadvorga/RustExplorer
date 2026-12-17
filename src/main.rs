@@ -276,6 +276,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let mut transfer = None;
             with(|a| {
                 let p = pt(l);
+                if a.on_files() && a.files_resize(p) {
+                    return;
+                }
                 if a.on_files() && a.tabs[a.index].files.as_mut().unwrap().page.drag(p) {
                     InvalidateRect(Some(h), Some(&a.body()), false);
                     return;
@@ -336,6 +339,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 if a.side_visible
                     && (p.x - a.px(a.side_width)).abs() < a.px(4)
                     && p.y > a.header_y(136)
+                {
+                    SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                } else if a.on_files()
+                    && a.tabs
+                        .get(a.index)
+                        .and_then(|tab| tab.files.as_ref())
+                        .and_then(|files| files.page.details_resize_hit(p))
+                        .is_some()
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                 }
@@ -462,6 +473,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let p = pt(l);
                 a.end_edit();
                 a.hide_tip();
+                if a.files_begin_resize(pt(l)) {
+                    return;
+                }
                 if a.on_files() && a.tabs[a.index].files.as_mut().unwrap().page.begin_drag(p) {
                     a.pressed = "scroll".into();
                     SetCapture(h);
@@ -533,6 +547,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     a.tabs[a.index].gallery.release();
                 }
                 if a.on_files() {
+                    a.files_end_resize();
                     a.tabs[a.index].files.as_mut().unwrap().page.release();
                     a.files_cancel_gesture();
                 }
@@ -548,8 +563,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let id = a.hit(p);
                 let pressed = std::mem::take(&mut a.pressed);
                 let file_gesture = msg == WM_LBUTTONUP && a.on_files() && a.files_release(p);
+                let file_resize = msg == WM_LBUTTONUP
+                    && pressed == "file:resize"
+                    && a.on_files()
+                    && a.files_end_resize();
                 ReleaseCapture();
-                if file_gesture {
+                if file_gesture || file_resize {
                     return;
                 }
                 a.side.end_scroll();
@@ -802,7 +821,9 @@ unsafe fn launch() -> Result<()> {
     };
     a.theme();
     a.layout();
-    let path = std::env::args().nth(1).unwrap_or_else(|| HOME.into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| settings.startup_path().to_owned());
     a.add(
         if std::path::Path::new(&path).is_absolute() && !path.contains('%') {
             path
@@ -1652,6 +1673,7 @@ impl App {
         } else {
             self.switch(self.index);
         }
+        self.caption();
         Ok(())
     }
     unsafe fn switch(&mut self, i: usize) {
@@ -1682,10 +1704,15 @@ impl App {
         self.redraw();
     }
     unsafe fn caption(&self) {
-        SetWindowTextW(
-            self.h,
-            &HSTRING::from(format!("{} — RustExplorer", self.tab().title)),
-        );
+        let tab = self.tab();
+        let title = if location::is_known_user_folder(&tab.path) {
+            location::display_name(&tab.path).unwrap_or_else(|| tab.title.clone())
+        } else if self.settings.enabled(options::Key::FullPathTitle) && files::supports(&tab.path) {
+            tab.path.clone()
+        } else {
+            tab.title.clone()
+        };
+        SetWindowTextW(self.h, &HSTRING::from(format!("{title} — RustExplorer")));
     }
     unsafe fn close(&mut self, i: usize) {
         if i >= self.tabs.len() {
@@ -2076,7 +2103,13 @@ impl App {
         match id {
             "mkdir" | "text" if !self.tab().can_create() => return,
             "newtab" => {
-                if let Err(e) = self.add(HOME.into()) {
+                let path = self.settings.startup_path();
+                let path = if std::path::Path::new(path).is_absolute() {
+                    path.to_owned()
+                } else {
+                    location::resolve(path, &self.tab().path).unwrap_or_else(|_| path.to_owned())
+                };
+                if let Err(e) = self.add(path) {
                     self.error(&e.to_string());
                 }
             }

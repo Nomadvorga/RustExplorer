@@ -616,6 +616,8 @@ mod tests {
             attributes: 0x80,
             size: 123,
             modified: 456,
+            created: 456,
+            metadata: Default::default(),
         }
     }
 
@@ -748,6 +750,8 @@ mod policy_tests {
             attributes: 0x80,
             size: 42,
             modified: 17,
+            created: 17,
+            metadata: Default::default(),
         }
     }
     #[test]

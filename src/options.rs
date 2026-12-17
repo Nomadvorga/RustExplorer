@@ -171,7 +171,7 @@ impl Settings {
         match self.value(Key::Startup) {
             1 => "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
             2 => "shell:Downloads",
-            _ => "::{679F85CB-0220-4080-B29B-5540CC05AAB6}",
+            _ => "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}",
         }
     }
     #[allow(dead_code)]
@@ -1908,6 +1908,21 @@ mod tests {
         let mut wrong = valid;
         wrong.push(0);
         assert!(Overrides::decode(&wrong).is_none());
+    }
+    #[test]
+    fn startup_locations_cover_home_this_pc_and_downloads() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.startup_path(),
+            "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}"
+        );
+        settings.set(Key::Startup, 1);
+        assert_eq!(
+            settings.startup_path(),
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        );
+        settings.set(Key::Startup, 2);
+        assert_eq!(settings.startup_path(), "shell:Downloads");
     }
     #[test]
     fn defaults_are_page_scoped_and_leave_unsupported_preferences_untouched() {

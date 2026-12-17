@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::LazyLock;
 use windows::{
     core::HSTRING,
     Win32::{System::Com::CoTaskMemFree, UI::Shell::*},
@@ -8,6 +9,10 @@ pub(crate) fn item(path: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None).ok() }
 }
 
+pub(crate) fn display_name(path: &str) -> Option<String> {
+    name(&item(path)?, SIGDN_NORMALDISPLAY)
+}
+
 pub(crate) fn name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     unsafe {
         let ptr = item.GetDisplayName(kind).ok()?;
@@ -15,6 +20,52 @@ pub(crate) fn name(item: &IShellItem, kind: SIGDN) -> Option<String> {
         CoTaskMemFree(Some(ptr.0.cast()));
         result.filter(|s| !s.is_empty())
     }
+}
+
+static KNOWN_FOLDER_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| unsafe {
+    [
+        windows::core::GUID::from_u128(0x374de290_123f_4565_9164_39c4925e467b), // Downloads
+        windows::core::GUID::from_u128(0xfdd39ad0_238f_46af_adb4_6c85480369c7), // Documents
+        windows::core::GUID::from_u128(0x33e28130_4e1e_4676_835a_98395c3bc3bb), // Pictures
+        windows::core::GUID::from_u128(0x4bd8d571_6d19_48d3_be97_422220080e43), // Music
+        windows::core::GUID::from_u128(0x18989b1d_99b5_455b_841c_ab7c74e4dDFC), // Videos
+    ]
+    .into_iter()
+    .filter_map(|id| {
+        let path = SHGetKnownFolderPath(&id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let value = path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast()));
+        value
+    })
+    .collect()
+});
+
+/// True for the user's localized Documents, Downloads, Pictures, Music, or Videos root.
+/// Their Shell display name stays concise even when full-path titles are enabled.
+pub(crate) fn is_known_user_folder(path: &str) -> bool {
+    let path = path.trim_end_matches(['\\', '/']);
+    KNOWN_FOLDER_PATHS.iter().any(|known| {
+        known
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(path)
+    })
+}
+
+/// The physical folder profile used by Explorer's Details defaults. The
+/// comparison is deliberately done against the resolved known-folder paths so
+/// redirected OneDrive folders keep the same category as their Shell root.
+pub(crate) fn folder_category(path: &str) -> Option<&'static str> {
+    let path = path.trim_end_matches(['\\', '/']);
+    for (category, root) in ["downloads", "documents", "pictures", "music", "videos"]
+        .into_iter()
+        .zip(KNOWN_FOLDER_PATHS.iter())
+    {
+        let root = root.trim_end_matches(['\\', '/']);
+        if path.eq_ignore_ascii_case(root) || path.starts_with(&format!("{root}\\")) {
+            return Some(category);
+        }
+    }
+    None
 }
 
 fn expand(mut text: &str) -> String {
@@ -261,29 +312,9 @@ pub unsafe fn subfolders(path: &str) -> Vec<(String, String)> {
 pub fn crumbs(path: &str, title: &str) -> Vec<(String, String)> {
     let mut result = Vec::new();
     let mut target = path.to_owned();
-    let profile = std::env::var("USERPROFILE").ok();
     loop {
-        // Treat the profile as a display root only. Navigation and editing
-        // still use the real filesystem path, including its drive letter.
-        if profile
-            .as_ref()
-            .is_some_and(|p| p.eq_ignore_ascii_case(target.trim_end_matches('\\')))
-        {
-            let label = item("shell:Profile")
-                .and_then(|i| name(&i, SIGDN_NORMALDISPLAY))
-                .unwrap_or_else(|| {
-                    Path::new(&target)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-            result.push((label, target));
-            break;
-        }
-        let label = if result.is_empty() && !title.is_empty() {
-            title.to_owned()
-        } else if target.eq_ignore_ascii_case("::{679F85CB-0220-4080-B29B-5540CC05AAB6}") {
+        let physical = Path::new(&target).is_absolute();
+        let label = if target.eq_ignore_ascii_case("::{679F85CB-0220-4080-B29B-5540CC05AAB6}") {
             "Быстрый доступ".into()
         } else if target.to_ascii_lowercase().starts_with("search-ms:") {
             "Результаты поиска".into()
@@ -291,6 +322,9 @@ pub fn crumbs(path: &str, title: &str) -> Vec<(String, String)> {
             item(&target)
                 .and_then(|i| name(&i, SIGDN_NORMALDISPLAY))
                 .filter(|s| !s.starts_with("::{"))
+                .or_else(|| {
+                    (!physical && result.is_empty() && !title.is_empty()).then(|| title.to_owned())
+                })
                 .unwrap_or_else(|| {
                     Path::new(&target)
                         .file_name()

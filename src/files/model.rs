@@ -5,15 +5,15 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
-        Arc,
+        Arc, LazyLock, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 use windows::{
-    core::PCWSTR,
+    core::{w, HSTRING, PCWSTR},
     Win32::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WPARAM},
         Storage::FileSystem::{
@@ -21,12 +21,23 @@ use windows::{
             GetFullPathNameW, FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_FLAGS,
             FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
         },
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Shell::{IShellItem2, SHCreateItemFromParsingName},
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
 };
 
 pub const READY: u32 = WM_APP + 48;
 const BATCH: usize = 256;
+static METADATA_CACHE: LazyLock<Mutex<std::collections::HashMap<String, CachedMetadata>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Clone)]
+struct CachedMetadata {
+    size: u64,
+    modified: u64,
+    value: Metadata,
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -66,6 +77,28 @@ pub struct Entry {
     pub attributes: u32,
     pub size: u64,
     pub modified: u64,
+    pub created: u64,
+    pub metadata: Metadata,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub status: String,
+    pub type_text: String,
+    pub tags: String,
+    pub track_number: String,
+    pub title: String,
+    pub artists: String,
+    pub album: String,
+    pub length: String,
+    pub authors: String,
+    pub categories: String,
+}
+
+impl Metadata {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,11 +112,13 @@ pub enum SortKey {
 enum Change {
     Batch(Vec<Entry>),
     Complete(Arc<Vec<Entry>>),
+    Metadata(u64, Vec<(PathBuf, Metadata)>),
     Error(String),
 }
 enum Command {
     Refresh,
     Sort(SortKey, bool),
+    Resort(Arc<Vec<Entry>>),
     SearchSort(Arc<Vec<Entry>>, (SortKey, bool)),
 }
 
@@ -100,6 +135,7 @@ pub struct Model {
     wake: Option<Arc<Wake>>,
     stop: Arc<AtomicBool>,
     notified: Arc<AtomicBool>,
+    metadata_generation: Arc<AtomicU64>,
     search: bool,
     settings: Settings,
 }
@@ -119,6 +155,7 @@ impl Default for Model {
             wake: None,
             stop: Arc::new(AtomicBool::new(false)),
             notified: Arc::new(AtomicBool::new(false)),
+            metadata_generation: Arc::new(AtomicU64::new(0)),
             search: false,
             settings: Settings::default(),
         }
@@ -144,6 +181,7 @@ impl Model {
     }
     pub fn navigate(&mut self, root: PathBuf, owner: HWND) {
         self.cancel();
+        self.metadata_generation.fetch_add(1, Ordering::AcqRel);
         self.root = root;
         self.owner = owner.0 as usize;
         self.search = false;
@@ -166,6 +204,7 @@ impl Model {
         let notified = self.notified.clone();
         let sorted = self.sorted;
         let settings = self.settings;
+        let metadata_generation = self.metadata_generation.clone();
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event == 0 {
             self.loading = false;
@@ -178,7 +217,16 @@ impl Model {
             .name("filesystem listing".into())
             .spawn(move || {
                 worker(
-                    root, owner, tx, commands, stop, notified, sorted, wake, settings,
+                    root,
+                    owner,
+                    tx,
+                    commands,
+                    stop,
+                    notified,
+                    sorted,
+                    wake,
+                    settings,
+                    metadata_generation,
                 );
             });
         if let Err(error) = spawn {
@@ -198,6 +246,7 @@ impl Model {
             return;
         }
         self.loading = true;
+        self.metadata_generation.fetch_add(1, Ordering::AcqRel);
         if !self
             .command
             .as_ref()
@@ -227,6 +276,7 @@ impl Model {
     }
     pub fn begin_search(&mut self, root: PathBuf, owner: HWND) {
         self.cancel();
+        self.metadata_generation.fetch_add(1, Ordering::AcqRel);
         self.root = root;
         self.owner = owner.0 as usize;
         self.search = true;
@@ -306,6 +356,26 @@ impl Model {
                     self.entries = entries;
                     self.loading = false;
                     self.error = None;
+                    changed = true;
+                }
+                Ok(Change::Metadata(generation, values)) => {
+                    if generation != self.metadata_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let mut values: std::collections::HashMap<_, _> = values.into_iter().collect();
+                    for entry in Arc::make_mut(&mut self.entries).iter_mut() {
+                        if let Some(metadata) = values.remove(&entry.path) {
+                            entry.metadata = metadata;
+                        }
+                    }
+                    if self.sorted.0 == SortKey::Type && !self.search {
+                        if let Some(command) = &self.command {
+                            let _ = command.send(Command::Resort(self.entries.clone()));
+                        }
+                        if let Some(wake) = &self.wake {
+                            wake.notify();
+                        }
+                    }
                     changed = true;
                 }
                 Ok(Change::Error(error)) => {
@@ -422,6 +492,9 @@ fn enumerate(
                 size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
                 modified: (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
                     | u64::from(data.ftLastWriteTime.dwLowDateTime),
+                created: (u64::from(data.ftCreationTime.dwHighDateTime) << 32)
+                    | u64::from(data.ftCreationTime.dwLowDateTime),
+                metadata: Metadata::default(),
             };
             if !preview_sent {
                 batch.push(entry.clone());
@@ -447,17 +520,165 @@ fn enumerate(
     Ok(entries)
 }
 
+unsafe fn metadata(path: &Path) -> Metadata {
+    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(
+        &HSTRING::from(path.to_string_lossy().into_owned()),
+        None,
+    ) else {
+        return Metadata::default();
+    };
+    let value = |name: PCWSTR| crate::preview::property(&item, name).unwrap_or_default();
+    Metadata {
+        status: value(w!("System.ItemStatus")),
+        type_text: value(w!("System.ItemTypeText")),
+        tags: value(w!("System.Keywords")),
+        track_number: value(w!("System.Media.TrackNumber")),
+        title: value(w!("System.Title")),
+        artists: value(w!("System.Music.Artist")),
+        album: value(w!("System.Music.AlbumTitle")),
+        length: value(w!("System.Media.Duration")),
+        authors: value(w!("System.Author")),
+        categories: value(w!("System.Category")),
+    }
+}
+
+fn cached_metadata(entry: &Entry) -> Metadata {
+    let key = entry.path.to_string_lossy().to_lowercase();
+    if let Ok(cache) = METADATA_CACHE.lock() {
+        if let Some(value) = cache
+            .get(&key)
+            .filter(|value| value.size == entry.size && value.modified == entry.modified)
+        {
+            return value.value.clone();
+        }
+    }
+    let value = unsafe { metadata(&entry.path) };
+    if let Ok(mut cache) = METADATA_CACHE.lock() {
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedMetadata {
+                size: entry.size,
+                modified: entry.modified,
+                value: value.clone(),
+            },
+        );
+    }
+    value
+}
+
+fn restore_cached_metadata(entries: &mut [Entry]) {
+    let Ok(cache) = METADATA_CACHE.lock() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(value) = cache
+            .get(&entry.path.to_string_lossy().to_lowercase())
+            .filter(|value| value.size == entry.size && value.modified == entry.modified)
+        {
+            entry.metadata = value.value.clone();
+        }
+    }
+}
+
+fn enrich_metadata(
+    entries: &mut Arc<Vec<Entry>>,
+    owner: usize,
+    tx: &SyncSender<Change>,
+    stop: &AtomicBool,
+    notified: &AtomicBool,
+    generation: u64,
+    current_generation: &AtomicU64,
+) -> bool {
+    let mut batch = Vec::with_capacity(16);
+    for entry in Arc::make_mut(entries).iter_mut() {
+        if stop.load(Ordering::Relaxed) || current_generation.load(Ordering::Acquire) != generation
+        {
+            return false;
+        }
+        if entry.is_dir || !entry.metadata.is_empty() {
+            continue;
+        }
+        let value = cached_metadata(entry);
+        if value.is_empty() {
+            continue;
+        }
+        entry.metadata = value.clone();
+        batch.push((entry.path.clone(), value));
+        if batch.len() == 16 {
+            if !send(
+                tx,
+                Change::Metadata(generation, std::mem::take(&mut batch)),
+                owner,
+                stop,
+                notified,
+            ) {
+                return false;
+            }
+        }
+    }
+    if !batch.is_empty()
+        && !send(
+            tx,
+            Change::Metadata(generation, batch),
+            owner,
+            stop,
+            notified,
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn start_metadata_worker(
+    entries: Arc<Vec<Entry>>,
+    owner: usize,
+    tx: SyncSender<Change>,
+    stop: Arc<AtomicBool>,
+    notified: Arc<AtomicBool>,
+    generation: u64,
+    current_generation: Arc<AtomicU64>,
+) {
+    let _ = thread::Builder::new()
+        .name("filesystem properties".into())
+        .spawn(move || {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            let mut entries = entries;
+            let _ = enrich_metadata(
+                &mut entries,
+                owner,
+                &tx,
+                &stop,
+                &notified,
+                generation,
+                &current_generation,
+            );
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+        });
+}
+
 fn sort_entries(entries: &mut [Entry], sorted: (SortKey, bool)) {
     let mut keys: Vec<_> = entries
         .iter()
         .map(|e| {
             (
                 e.label.to_lowercase(),
-                e.path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase(),
+                if !e.metadata.type_text.is_empty() {
+                    e.metadata.type_text.to_lowercase()
+                } else if e.is_dir {
+                    "папка с файлами".to_owned()
+                } else {
+                    e.path
+                        .extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase()
+                },
             )
         })
         .collect();
@@ -465,25 +686,24 @@ fn sort_entries(entries: &mut [Entry], sorted: (SortKey, bool)) {
     order.sort_unstable_by(|a, b| {
         let a = *a;
         let b = *b;
-        // Directories remain grouped first in either direction.
-        entries[b].is_dir.cmp(&entries[a].is_dir).then_with(|| {
-            let field = match sorted.0 {
-                SortKey::Name => natural(&keys[a].0, &keys[b].0),
-                SortKey::Type => keys[a]
-                    .1
-                    .cmp(&keys[b].1)
-                    .then_with(|| natural(&keys[a].0, &keys[b].0)),
-                SortKey::Modified => entries[a].modified.cmp(&entries[b].modified),
-                SortKey::Size => entries[a].size.cmp(&entries[b].size),
-            }
+        let field = match sorted.0 {
+            SortKey::Name => natural(&keys[a].0, &keys[b].0),
+            SortKey::Type => natural(&keys[a].1, &keys[b].1),
+            SortKey::Modified => entries[a].modified.cmp(&entries[b].modified),
+            SortKey::Size => entries[a].size.cmp(&entries[b].size),
+        };
+        let field = if sorted.1 { field.reverse() } else { field };
+        // Explorer keeps folders first for name order. Other columns control
+        // the order; folders precede files only when their property values tie.
+        let folders = entries[b].is_dir.cmp(&entries[a].is_dir);
+        let primary = if sorted.0 == SortKey::Name {
+            folders.then(field)
+        } else {
+            field.then(folders)
+        };
+        primary
             .then_with(|| natural(&keys[a].0, &keys[b].0))
-            .then_with(|| entries[a].path.cmp(&entries[b].path));
-            if sorted.1 {
-                field.reverse()
-            } else {
-                field
-            }
-        })
+            .then_with(|| entries[a].path.cmp(&entries[b].path))
     });
     // Apply the permutation in place; no second set of full path/name strings.
     let mut target = vec![0; order.len()];
@@ -580,14 +800,17 @@ fn worker(
     mut sorted: (SortKey, bool),
     wake: Arc<Wake>,
     settings: Settings,
+    metadata_generation: Arc<AtomicU64>,
 ) {
     let mut watch = crate::find::FolderWatch::new(&root);
     let mut entries = Arc::new(Vec::new());
     let mut reload = true;
     let mut first = true;
     let mut fallback = Instant::now();
+    let mut retry_missing = false;
     while !stop.load(Ordering::Relaxed) {
         if reload {
+            let generation = metadata_generation.fetch_add(1, Ordering::AcqRel) + 1;
             // Arm before enumeration. Keep the previous rows during refresh and
             // replace them atomically only when the fresh traversal is complete.
             if !first {
@@ -605,6 +828,7 @@ fn worker(
                         break;
                     }
                     sort_entries(&mut found, sorted);
+                    restore_cached_metadata(&mut found);
                     entries = Arc::new(found);
                     if !send(
                         &tx,
@@ -615,11 +839,22 @@ fn worker(
                     ) {
                         break;
                     }
+                    start_metadata_worker(
+                        entries.clone(),
+                        owner,
+                        tx.clone(),
+                        stop.clone(),
+                        notified.clone(),
+                        generation,
+                        metadata_generation.clone(),
+                    );
+                    retry_missing = false;
                 }
                 Err(error) => {
                     if !send(&tx, Change::Error(error), owner, &stop, &notified) {
                         break;
                     }
+                    retry_missing = true;
                 }
             }
             first = false;
@@ -638,7 +873,13 @@ fn worker(
                 handles.len() as u32,
                 handles.as_ptr(),
                 0,
-                if watch.is_some() { u32::MAX } else { 5000 },
+                if watch.is_some() {
+                    u32::MAX
+                } else if retry_missing {
+                    250
+                } else {
+                    5000
+                },
             );
         }
         if stop.load(Ordering::Relaxed) {
@@ -651,10 +892,15 @@ fn worker(
                     sorted = (key, descending);
                     sort = true;
                 }
+                Command::Resort(snapshot) => {
+                    entries = snapshot;
+                    sort = true;
+                }
                 Command::SearchSort(_, _) => {}
             }
         }
         if sort && !reload {
+            restore_cached_metadata(Arc::make_mut(&mut entries).as_mut_slice());
             sort_entries(Arc::make_mut(&mut entries).as_mut_slice(), sorted);
             if !send(
                 &tx,
@@ -847,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn natural_sort_handles_large_numbers_and_keeps_directories_first() {
+    fn name_sort_keeps_directories_first_but_other_columns_sort_by_value() {
         let mut rows: Vec<_> = [
             "File10",
             "File02",
@@ -864,6 +1110,8 @@ mod tests {
             attributes: 0,
             size: 0,
             modified: 0,
+            created: 0,
+            metadata: Default::default(),
         })
         .collect();
         rows.push(Entry {
@@ -874,6 +1122,8 @@ mod tests {
             attributes: 0x10,
             size: 0,
             modified: 0,
+            created: 0,
+            metadata: Default::default(),
         });
         sort_entries(&mut rows, (SortKey::Name, false));
         assert_eq!(
@@ -887,6 +1137,24 @@ mod tests {
                 "File9999999999999999999999"
             ]
         );
+        rows[0].modified = 10;
+        rows[1].modified = 10;
+        rows[2].modified = 20;
+        rows[3].modified = 40;
+        rows[4].modified = 50;
+        rows[5].modified = 15;
+        sort_entries(&mut rows, (SortKey::Modified, false));
+        assert_eq!(
+            rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            [
+                "ZFolder",
+                "File2",
+                "File9999999999999999999999",
+                "File02",
+                "File3",
+                "File10"
+            ]
+        );
         sort_entries(&mut rows, (SortKey::Name, true));
         assert_eq!(
             rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
@@ -898,6 +1166,37 @@ mod tests {
                 "File02",
                 "File2"
             ]
+        );
+
+        let mut typed = [
+            ("z.txt", "Text Document", false),
+            ("a.bin", "Archive", false),
+            ("folder", "Folder", true),
+            ("b.bin", "Archive", false),
+        ]
+        .into_iter()
+        .map(|(name, kind, is_dir)| Entry {
+            path: PathBuf::from(name),
+            name: name.into(),
+            label: name.into(),
+            is_dir,
+            attributes: if is_dir { 0x10 } else { 0 },
+            size: 0,
+            modified: 0,
+            created: 0,
+            metadata: Metadata {
+                type_text: kind.into(),
+                ..Default::default()
+            },
+        })
+        .collect::<Vec<_>>();
+        sort_entries(&mut typed, (SortKey::Type, false));
+        assert_eq!(
+            typed
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a.bin", "b.bin", "folder", "z.txt"]
         );
     }
 

@@ -837,6 +837,8 @@ mod tests {
                     attributes: 0,
                     size: 0,
                     modified: 0,
+                    created: 0,
+                    metadata: Default::default(),
                 })
                 .collect(),
         )
@@ -906,6 +908,8 @@ mod tests {
             attributes: 0,
             size: 0,
             modified: 0,
+            created: 0,
+            metadata: Default::default(),
         }]);
         let mut metrics = Metrics::default();
         let (streamed, _) = metrics.request_streaming(&entries, 0, format(60), 1, vec![0..1]);
