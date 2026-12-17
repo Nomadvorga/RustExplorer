@@ -23,6 +23,18 @@ function Selected-Ui {
 }
 function Key-Ui([int]$key,[int[]]$mods=@()){[UiNative]::Key($h,$key,$mods);Pause-Ui;[UiNative]::ResetKeys($h)}
 function Wait-Ui([scriptblock]$condition){for($i=0;$i -lt 80;$i++){if(& $condition){return $true};Pause-Ui 100};$false}
+function Drag-Ui([int]$x1,[int]$y1,[int]$x2,[int]$y2,[bool]$release=$true){
+ $client=[UiNative]::ClientBounds($h)
+ $xy=(($y1-$client.Top) -shl 16) -bor (($x1-$client.Left) -band 65535)
+ [void][UiNative]::PostMessage($h,513,1,$xy);Pause-Ui 40
+ foreach($step in 1..8){
+  $x=[int]($x1+($x2-$x1)*$step/8);$y=[int]($y1+($y2-$y1)*$step/8)
+  $xy=(($y-$client.Top) -shl 16) -bor (($x-$client.Left) -band 65535)
+  [void][UiNative]::PostMessage($h,512,1,$xy);Pause-Ui 20
+ }
+ if($release){[void][UiNative]::PostMessage($h,514,0,$xy)}
+ Pause-Ui 100
+}
 function Rectangle-Ui([int[]]$modifiers=@(),[bool]$release=$true){
  $last=(Item-Ui 'Document011.txt').Current.BoundingRectangle
  $seventh=(Item-Ui 'Document007.txt').Current.BoundingRectangle
@@ -35,7 +47,7 @@ function Rectangle-Ui([int[]]$modifiers=@(),[bool]$release=$true){
    $y=[int]($start+($end-$start)*$step/8)
    $xy=(($y-$client.Top) -shl 16) -bor (($x+110-$client.Left) -band 65535)
    [void][UiNative]::PostMessage($h,512,($flags -bor 1),$xy);Pause-Ui 20
-  }
+   }
   if($release){[void][UiNative]::PostMessage($h,514,$flags,$xy)}
   Pause-Ui 100
 }
@@ -95,8 +107,36 @@ try {
    foreach($step in 1..8){[UiNative]::Point($h,[int]($left+($right-$left)*$step/8),[int]($bottom+($top-$bottom)*$step/8));Pause-Ui 20}
    [UiNative]::Point($h,$right,$top,'release');Pause-Ui
    Assert-Ui (((Selected-Ui)-join ',') -eq ($expected-join ',')) ("rectangle-follows-item-geometry-in-"+$mode.Name) ((Selected-Ui)-join ',')
-   [UiNative]::Capture($h,"$out/rectangle-$($mode.Name).png",$false)
-  }
+    [UiNative]::Capture($h,"$out/rectangle-$($mode.Name).png",$false)
+   }
+   foreach($i in 12..179){[IO.File]::WriteAllText((Join-Path $fixture ('Document{0:000}.txt' -f $i)),"Owned horizontal rectangle fixture $i")}
+   [void][UiNative]::MoveWindow($h,0,0,800,450,$true);Key-Ui 53 @(17,16);Key-Ui 27
+   $list=$null;$scroll=$null
+   Assert-Ui (Wait-Ui {
+    $script:list=[System.Windows.Automation.AutomationElement]::FromHandle($h).FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)|Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::List -and $_.Current.Name -eq 'Файлы'}|Select-Object -First 1
+    if(!$list){return $false};$script:scroll=[System.Windows.Automation.ScrollPattern]$list.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+    $scroll.Current.HorizontallyScrollable -and !$scroll.Current.VerticallyScrollable
+   }) 'list-rectangle-fixture-has-horizontal-scroll'
+   $scroll.SetScrollPercent(60,-1);Pause-Ui 250
+   $body=$list.Current.BoundingRectangle
+   $column=@(Items-Ui|Where-Object {$_.Current.BoundingRectangle.Left -gt $body.Left+20 -and $_.Current.BoundingRectangle.Right -lt $body.Right-20}|Group-Object {$_.Current.BoundingRectangle.Left}|Sort-Object {[double]$_.Name}|Where-Object Count -ge 3|Select-Object -First 1)
+   if(!$column.Count){throw 'No complete visible column for horizontal rectangle'}
+   $targets=@($column[0].Group|Sort-Object {$_.Current.BoundingRectangle.Top}|Select-Object -First 3)
+   $first=$targets[0].Current.BoundingRectangle;$last=$targets[-1].Current.BoundingRectangle
+   Drag-Ui ([int]$first.Right+3) ([int]$first.Top+1) ([int]$first.Left+2) ([int]$last.Bottom-1)
+   $expected=@($targets|ForEach-Object {$_.Current.Name}|Sort-Object)
+   Assert-Ui (((Selected-Ui)-join ',') -eq ($expected-join ',')) 'rectangle-selects-exact-files-after-horizontal-scroll' ((Selected-Ui)-join ',')
+   [UiNative]::Capture($h,"$out/rectangle-horizontal.png",$false)
+   Key-Ui 27
+   $before=$scroll.Current.HorizontalScrollPercent
+   Drag-Ui ([int]$first.Right+3) ([int]$first.Top+1) ([int]$body.Right+15) ([int]$last.Bottom-1) $false
+   Pause-Ui 350
+   Assert-Ui ($scroll.Current.HorizontalScrollPercent -gt $before) 'captured-rectangle-autoscrolls-on-horizontal-axis'
+   $client=[UiNative]::ClientBounds($h)
+   $xy=(([int]$last.Bottom-1-$client.Top) -shl 16) -bor (([int]$body.Right+15-$client.Left) -band 65535)
+   [void][UiNative]::PostMessage($h,514,0,$xy);Pause-Ui 100
+   Key-Ui 27;Key-Ui 65 @(17)
+   Assert-Ui (@(Selected-Ui).Count -eq @(Items-Ui).Count) 'keyboard-selection-works-after-horizontal-autoscroll'
 } finally {
  [UiNative]::ResetKeys($h)
  if($h -ne [intptr]::Zero){[void][UiNative]::PostMessage($h,16,0,0);Pause-Ui 300}
