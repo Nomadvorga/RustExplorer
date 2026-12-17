@@ -32,7 +32,6 @@ const FULL_PATH: u32 = 4;
 const ATTRIBUTES: u32 = 0x100;
 const REQUEST_FLAGS: u32 = FULL_PATH | ATTRIBUTES;
 const MAX_PACKET: usize = 20 * 1024 * 1024;
-const EXCLUDED: u32 = 0x6; // HIDDEN | SYSTEM
 const REPARSE: u32 = 0x400;
 
 #[derive(Default)]
@@ -305,45 +304,29 @@ fn candidate_regex(needle: &str) -> String {
     best.1
 }
 
-// Check ancestors once per directory, bounded independently of result count.
-// An explicit root may itself be hidden/system, just as in the scanner.
-unsafe fn visible_parent(
-    parent: &Path,
+/// Apply the exact local predicate to every IPC candidate, ignoring stale
+/// indexed attributes. Also used by fixture tests without a running service.
+pub(super) fn candidate(
+    path: PathBuf,
+    needle: &str,
+    prefix: &str,
     root: &str,
     cache: &mut HashMap<PathBuf, bool>,
     output: &Output,
-) -> bool {
-    let mut pending = Vec::new();
-    let mut next = Some(parent);
-    let mut visible = false;
-    while let Some(path) = next {
-        if output.cancelled() {
-            return false;
-        }
-        if path.to_string_lossy().trim_end_matches('\\').to_lowercase() == root {
-            visible = true;
-            break;
-        }
-        if let Some(&value) = cache.get(path) {
-            visible = value;
-            break;
-        }
-        let attr = GetFileAttributesW(PCWSTR(wide_path(path).as_ptr()));
-        pending.push(path.to_path_buf());
-        if attr == u32::MAX || attr & (EXCLUDED | REPARSE) != 0 {
-            break;
-        }
-        next = path.parent();
+) -> Option<Hit> {
+    if output.cancelled()
+        || !path.to_string_lossy().to_lowercase().starts_with(prefix)
+        || !path
+            .file_name()?
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(needle)
+        || !output.visible_parent(path.parent()?, root, cache)
+    {
+        return None;
     }
-    if cache.len() + pending.len() > 4096 {
-        cache.clear();
-    }
-    for path in pending {
-        if cache.len() < 4096 {
-            cache.insert(path, visible);
-        }
-    }
-    visible
+    let hit = Hit::read(path)?;
+    output.settings.accepts(hit.attributes).then_some(hit)
 }
 
 /// false means no indexed results were delivered: safely use the scanner.
@@ -415,37 +398,9 @@ pub(super) fn search(root: &Path, needle: &str, output: &Output) -> bool {
                 if output.cancelled() {
                     return true;
                 }
-                // Enforce scope independently of the IPC query, including the
-                // separator boundary (C:\foo must never admit C:\foobar).
-                if !path
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .starts_with(&prefix_key)
+                if let Some(hit) =
+                    candidate(path, needle, &prefix_key, &root_key, &mut cache, output)
                 {
-                    continue;
-                }
-                let Some(name) = path.file_name() else {
-                    continue;
-                };
-                if !name.to_string_lossy().to_lowercase().contains(needle) {
-                    continue;
-                }
-                if output.cancelled() {
-                    return true;
-                }
-                let Some(parent) = path.parent() else {
-                    continue;
-                };
-                if visible_parent(parent, &root_key, &mut cache, output) {
-                    // Only exact, visible filename/scope matches reach the disk.
-                    // Never deliver stale attributes, sizes, dates or deleted
-                    // paths from Everything's independently maintained index.
-                    let Some(hit) = Hit::read(path) else {
-                        continue;
-                    };
-                    if hit.attributes & EXCLUDED != 0 {
-                        continue;
-                    }
                     if !output.send(hit) {
                         return true;
                     }
@@ -553,6 +508,7 @@ mod tests {
         let hit = Hit {
             path: PathBuf::from("first"),
             name: "first".to_owned(),
+            label: "first".to_owned(),
             is_dir: false,
             attributes: 0,
             size: 0,
@@ -560,11 +516,12 @@ mod tests {
         };
         tx.send(hit.clone()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: stop.clone(),
-            state: Arc::new(AtomicU8::new(0)),
-        };
+            stop.clone(),
+            Arc::new(AtomicU8::new(0)),
+            super::super::test_settings(),
+        );
         let (finished_tx, finished_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             finished_tx.send(output.send(hit)).unwrap();
@@ -586,11 +543,12 @@ mod tests {
         let prefix = format!("{}\\", root.trim_end_matches('\\'));
         let query = format!("(?s)^{}.+$", escape_regex(&prefix));
         let (tx, _rx) = sync_channel(1);
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(AtomicU8::new(0)),
-        };
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU8::new(0)),
+            super::super::test_settings(),
+        );
         unsafe {
             let drive = root.as_bytes()[0].to_ascii_uppercase() - b'A';
             let endpoint = FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), None)
@@ -673,11 +631,12 @@ mod tests {
             let (tx, rx) = sync_channel(256);
             let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::new(AtomicU8::new(0));
-            let output = Output {
+            let output = Output::new(
                 tx,
-                stop: stop.clone(),
-                state: state.clone(),
-            };
+                stop.clone(),
+                state.clone(),
+                super::super::test_settings(),
+            );
             let started = Instant::now();
             let worker =
                 std::thread::spawn(move || {

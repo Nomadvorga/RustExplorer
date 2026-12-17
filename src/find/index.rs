@@ -15,8 +15,7 @@ use std::{
 use windows::{
     core::PCWSTR,
     Win32::Storage::FileSystem::{
-        GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     },
 };
 
@@ -67,7 +66,6 @@ unsafe extern "system" {
 const MAX_SCOPES: usize = 4;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
-const EXCLUDED: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
 // File/directory names, attributes and security (access changes). Windows buffers
 // changes until the next query; the notification armer does not poll or scan.
 const FILTER: u32 = 0x1 | 0x2 | 0x4 | 0x100;
@@ -309,6 +307,7 @@ struct Entry {
 }
 struct Scope {
     root: PathBuf,
+    policy: [bool; 3],
     watch: Watch,
     watched_relative: Vec<u16>,
     identity: (u32, [u32; 2], u32),
@@ -343,6 +342,7 @@ impl Scope {
         }
         Some(Self {
             root,
+            policy: [false; 3],
             watch,
             watched_relative,
             identity: root_identity,
@@ -472,10 +472,22 @@ fn search_cached(
     needle: &str,
     output: &Output,
 ) -> bool {
+    use crate::options::Key;
+    let policy = [
+        Key::ShowHidden,
+        Key::ShowProtected,
+        Key::SearchSystemFolders,
+    ]
+    .map(|key| output.settings.enabled(key));
     if let Some(position) = cache.iter().position(|scope| scope.root == root) {
         let mut scope = cache.remove(position);
-        if scope.clean() {
+        if scope.policy == policy && scope.clean() {
             output.state.fetch_or(INDEX, Ordering::Relaxed);
+            let root_key = display
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_lowercase();
+            let mut parents = std::collections::HashMap::new();
             for entry in &scope.entries {
                 if output.cancelled() {
                     break;
@@ -484,7 +496,13 @@ fn search_cached(
                     // Match-time metadata rejects disappeared/hidden entries.
                     // Parent-attribute changes also signal the subtree watcher.
                     if let Some(hit) = Hit::read(display.join(&entry.relative)) {
-                        if hit.attributes & EXCLUDED == 0 && !output.send(hit) {
+                        if output.settings.accepts(hit.attributes)
+                            && hit
+                                .path
+                                .parent()
+                                .is_some_and(|p| output.visible_parent(p, &root_key, &mut parents))
+                            && !output.send(hit)
+                        {
                             break;
                         }
                     }
@@ -502,6 +520,7 @@ fn search_cached(
     let Some(mut scope) = Scope::new(root.to_path_buf()) else {
         return false;
     };
+    scope.policy = policy;
     output.state.fetch_or(INDEX | INDEXING, Ordering::Relaxed);
     let complete = build(&mut scope, &display, needle, output);
     output.state.fetch_and(!INDEXING, Ordering::Relaxed);
@@ -552,7 +571,7 @@ fn build(scope: &mut Scope, display: &Path, needle: &str, output: &Output) -> bo
             continue;
         };
         let attr = metadata.file_attributes();
-        if attr & EXCLUDED != 0 {
+        if !output.settings.accepts(attr) {
             continue;
         }
         let name = entry.file_name();
@@ -578,7 +597,10 @@ fn build(scope: &mut Scope, display: &Path, needle: &str, output: &Output) -> bo
         if matches && !output.send(Hit::from_metadata(display.join(&relative), &metadata)) {
             return false;
         }
-        if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+            && attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+            && output.settings.search_descends(attr)
+        {
             match std::fs::read_dir(entry.path()) {
                 Ok(directory) => stack.push((relative, directory)),
                 Err(_) => {
@@ -638,11 +660,12 @@ mod tests {
     fn collect(cache: &mut Vec<Scope>, root: &Path, needle: &str) -> (BTreeSet<PathBuf>, u8) {
         let (tx, rx) = sync_channel(20_000);
         let state = Arc::new(AtomicU8::new(0));
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: Arc::new(AtomicBool::new(false)),
-            state: state.clone(),
-        };
+            Arc::new(AtomicBool::new(false)),
+            state.clone(),
+            super::super::test_settings(),
+        );
         let canonical = std::fs::canonicalize(root).unwrap();
         assert!(search_cached(
             cache,
@@ -672,7 +695,9 @@ mod tests {
 
     #[test]
     fn watcher_rebuilds_after_nested_create_rename_delete_and_attributes() {
-        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+        use windows::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        };
         let fixture = Fixture::new();
         fixture.file("nested/old-match.txt");
         let mut cache = Vec::new();
@@ -846,11 +871,12 @@ mod tests {
         }
         let (tx, rx) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: stop.clone(),
-            state: Arc::new(AtomicU8::new(0)),
-        };
+            stop.clone(),
+            Arc::new(AtomicU8::new(0)),
+            super::super::test_settings(),
+        );
         let root = fixture.0.clone();
         let worker = std::thread::spawn(move || {
             let mut cache = Vec::new();
@@ -886,11 +912,12 @@ mod tests {
             let (tx, rx) = sync_channel(RESULT_CAPACITY);
             let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::new(AtomicU8::new(0));
-            let output = Output {
+            let output = Output::new(
                 tx,
-                stop: stop.clone(),
-                state: state.clone(),
-            };
+                stop.clone(),
+                state.clone(),
+                super::super::test_settings(),
+            );
             let root = root.to_path_buf();
             let needle = needle.to_owned();
             let started = Instant::now();

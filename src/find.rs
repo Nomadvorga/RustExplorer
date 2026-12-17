@@ -1,4 +1,7 @@
+use crate::options::{ExtensionCache, Settings};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     fs::Metadata,
     os::windows::ffi::OsStrExt,
     os::windows::fs::MetadataExt,
@@ -14,8 +17,8 @@ use std::{
 use windows::{
     core::PCWSTR,
     Win32::Storage::FileSystem::{
-        GetFileAttributesExW, GetFileExInfoStandard, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY,
-        WIN32_FILE_ATTRIBUTE_DATA,
+        GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard, GetLogicalDrives,
+        FILE_ATTRIBUTE_DIRECTORY, WIN32_FILE_ATTRIBUTE_DATA,
     },
 };
 
@@ -35,12 +38,20 @@ const INDEX: u8 = 8;
 const INDEXING: u8 = 16;
 const RESULT_CAPACITY: usize = 256;
 
+#[cfg(test)]
+fn test_settings() -> Settings {
+    let mut settings = Settings::default();
+    settings.set(crate::options::Key::HideExtensions, 0);
+    settings
+}
+
 /// A native search row, fully materialized by the search worker. `modified` is
 /// the Windows FILETIME value (100 ns intervals since 1601-01-01 UTC).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub path: PathBuf,
     pub name: String,
+    pub label: String,
     pub is_dir: bool,
     pub attributes: u32,
     pub size: u64,
@@ -51,6 +62,11 @@ impl Hit {
     fn from_metadata(path: PathBuf, metadata: &Metadata) -> Self {
         let attributes = metadata.file_attributes();
         Self {
+            label: path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
             name: path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -78,6 +94,11 @@ impl Hit {
             .ok()?;
         }
         Some(Self {
+            label: path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
             name: path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -120,14 +141,42 @@ struct Output {
     tx: SyncSender<Hit>,
     stop: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    settings: Settings,
+    extensions: RefCell<ExtensionCache>,
 }
 
 impl Output {
+    fn new(
+        tx: SyncSender<Hit>,
+        stop: Arc<AtomicBool>,
+        state: Arc<AtomicU8>,
+        settings: Settings,
+    ) -> Self {
+        Self {
+            tx,
+            stop,
+            state,
+            settings,
+            extensions: RefCell::new(ExtensionCache::default()),
+        }
+    }
     fn cancelled(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
     fn send(&self, mut hit: Hit) -> bool {
+        if !self.settings.accepts(hit.attributes) {
+            return !self.cancelled();
+        }
+        let rule = if hit.is_dir {
+            Default::default()
+        } else {
+            self.extensions.borrow_mut().resolve(&hit.name)
+        };
+        hit.label = self
+            .settings
+            .display_name(&hit.name, hit.is_dir, rule)
+            .to_owned();
         loop {
             if self.cancelled() {
                 return false;
@@ -143,6 +192,47 @@ impl Output {
                 }
             }
         }
+    }
+
+    /// Share the same descent policy between warm indexes and IPC candidates.
+    /// Explicitly chosen roots are searchable even when their own attributes are hidden.
+    fn visible_parent(
+        &self,
+        parent: &std::path::Path,
+        root: &str,
+        cache: &mut HashMap<PathBuf, bool>,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let mut next = Some(parent);
+        let mut visible = false;
+        while let Some(path) = next {
+            if self.cancelled() {
+                return false;
+            }
+            if path.to_string_lossy().trim_end_matches('\\').to_lowercase() == root {
+                visible = true;
+                break;
+            }
+            if let Some(&value) = cache.get(path) {
+                visible = value;
+                break;
+            }
+            let attr = unsafe { GetFileAttributesW(PCWSTR(wide_path(path).as_ptr())) };
+            pending.push(path.to_path_buf());
+            if attr == u32::MAX || attr & 0x400 != 0 || !self.settings.search_descends(attr) {
+                break;
+            }
+            next = path.parent();
+        }
+        if cache.len() + pending.len() > 4096 {
+            cache.clear();
+        }
+        for path in pending {
+            if cache.len() < 4096 {
+                cache.insert(path, visible);
+            }
+        }
+        visible
     }
 }
 
@@ -179,7 +269,7 @@ fn wide_path(path: &std::path::Path) -> Vec<u16> {
 }
 
 impl Search {
-    pub fn start(scope: &str, query: &str) -> Self {
+    pub fn start(scope: &str, query: &str, settings: Settings) -> Self {
         let mut dirs = vec![PathBuf::from(scope)];
         if scope.starts_with("::") {
             dirs.clear();
@@ -193,11 +283,7 @@ impl Search {
         let (tx, rx) = sync_channel(RESULT_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(0));
-        let output = Output {
-            tx,
-            stop: stop.clone(),
-            state: state.clone(),
-        };
+        let output = Output::new(tx, stop.clone(), state.clone(), settings);
         let needle = query.trim_matches('*').to_lowercase();
         let worker = thread::spawn(move || {
             for root in dirs {
@@ -308,7 +394,7 @@ mod tests {
     }
 
     fn collect(scope: &Path, query: &str) -> Vec<Hit> {
-        let mut search = Search::start(scope.to_str().unwrap(), query);
+        let mut search = Search::start(scope.to_str().unwrap(), query, test_settings());
         let mut hits = Vec::new();
         let start = Instant::now();
         while search.is_pending() {
@@ -398,6 +484,7 @@ mod tests {
         Hit {
             path: PathBuf::from(format!("result-{n}.txt")),
             name: format!("result-{n}.txt"),
+            label: format!("result-{n}.txt"),
             is_dir: false,
             attributes: 0x20,
             size: n as u64,
@@ -409,11 +496,7 @@ mod tests {
         let (tx, rx) = sync_channel(RESULT_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(INDEX));
-        let output = Output {
-            tx,
-            stop: stop.clone(),
-            state: state.clone(),
-        };
+        let output = Output::new(tx, stop.clone(), state.clone(), test_settings());
         let produced = Arc::new(AtomicUsize::new(0));
         let worker_produced = produced.clone();
         let worker = thread::spawn(move || {
@@ -473,5 +556,190 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(worker.join().unwrap(), RESULT_CAPACITY);
+    }
+
+    #[test]
+    fn all_backends_share_visibility_descent_and_labels_when_policy_changes() {
+        use crate::options::{ExtensionCache, Key};
+        use windows::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        };
+        let fixture = Fixture::new();
+        let mut candidates = Vec::new();
+        let mut marked = Vec::new();
+        for (name, attr) in [
+            ("visible-match.txt", 0),
+            (".dot-match", 0),
+            ("unknown-match.reopts_unknown_9c2", 0),
+            ("hidden-match.txt", 2),
+            ("system-match.txt", 4),
+            ("protected-match.txt", 6),
+        ] {
+            let path = fixture.0.join(name);
+            std::fs::write(&path, b"owned policy fixture").unwrap();
+            if attr != 0 {
+                unsafe {
+                    SetFileAttributesW(
+                        PCWSTR(wide_path(&path).as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(attr),
+                    )
+                    .unwrap();
+                }
+                marked.push(path.clone());
+            }
+            candidates.push(path);
+        }
+        for (name, attr) in [
+            ("visible-dir", 0),
+            ("hidden-dir", 2),
+            ("system-dir", 4),
+            ("protected-dir", 6),
+        ] {
+            let dir = fixture.0.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("nested-match.txt");
+            std::fs::write(&path, b"nested fixture").unwrap();
+            if attr != 0 {
+                unsafe {
+                    SetFileAttributesW(
+                        PCWSTR(wide_path(&dir).as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(attr),
+                    )
+                    .unwrap();
+                }
+                marked.push(dir);
+            }
+            candidates.push(path);
+        }
+        let root_key = fixture
+            .0
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase();
+        let prefix = format!("{root_key}\\");
+        let mut associations = ExtensionCache::default();
+        assert!(
+            associations.resolve("visible-match.txt").registered,
+            "fixture expects a registered .txt association"
+        );
+        // Revisit the same scope with every policy. Existing cold/warm names
+        // must not survive a policy change that prunes a subtree.
+        for pass in 0..2 {
+            // Repeat every policy for its warm path, then change only labels
+            // while reusing the same visibility/descent scope.
+            for bits in (0..8u8).flat_map(|policy| [policy, policy, policy | 8, policy | 8]) {
+                let mut settings = test_settings();
+                for (bit, key) in [
+                    Key::ShowHidden,
+                    Key::ShowProtected,
+                    Key::SearchSystemFolders,
+                    Key::HideExtensions,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    settings.set(key, (bits >> bit) & 1);
+                }
+                let mut backend_hits = Vec::new();
+                for backend in 0..3 {
+                    let (tx, rx) = sync_channel(100);
+                    let output = Output::new(
+                        tx,
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(AtomicU8::new(0)),
+                        settings,
+                    );
+                    match backend {
+                        0 => scanner::search(&fixture.0, "match", &output),
+                        1 => assert!(index::search(&fixture.0, "match", &output)),
+                        _ => {
+                            let mut parents = HashMap::new();
+                            for path in &candidates {
+                                if let Some(hit) = everything::candidate(
+                                    path.clone(),
+                                    "match",
+                                    &prefix,
+                                    &root_key,
+                                    &mut parents,
+                                    &output,
+                                ) {
+                                    assert!(output.send(hit));
+                                }
+                            }
+                            assert!(everything::candidate(
+                                fixture.0.with_extension("sibling").join("match.txt"),
+                                "match",
+                                &prefix,
+                                &root_key,
+                                &mut parents,
+                                &output
+                            )
+                            .is_none());
+                        }
+                    }
+                    drop(output);
+                    let mut hits: Vec<_> = rx.into_iter().collect();
+                    hits.sort_by(|a, b| a.path.cmp(&b.path));
+                    backend_hits.push(hits);
+                }
+                assert_eq!(
+                    backend_hits[0], backend_hits[1],
+                    "scanner/index policy={bits} pass={pass}"
+                );
+                assert_eq!(
+                    backend_hits[0], backend_hits[2],
+                    "scanner/IPC policy={bits} pass={pass}"
+                );
+                let names: std::collections::BTreeSet<_> = backend_hits[0]
+                    .iter()
+                    .map(|h| {
+                        h.path
+                            .strip_prefix(&fixture.0)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
+                    .collect();
+                let mut expected = vec![
+                    "visible-match.txt",
+                    ".dot-match",
+                    "unknown-match.reopts_unknown_9c2",
+                    "system-match.txt",
+                    "visible-dir/nested-match.txt",
+                ];
+                if bits & 1 != 0 {
+                    expected.extend(["hidden-match.txt", "hidden-dir/nested-match.txt"]);
+                }
+                if bits & 4 != 0 {
+                    expected.push("system-dir/nested-match.txt");
+                }
+                if bits & 3 == 3 {
+                    expected.push("protected-match.txt");
+                    if bits & 4 != 0 {
+                        expected.push("protected-dir/nested-match.txt");
+                    }
+                }
+                assert_eq!(
+                    names,
+                    expected.into_iter().map(str::to_owned).collect(),
+                    "policy={bits}"
+                );
+                for hit in &backend_hits[0] {
+                    assert_eq!(hit.name, hit.path.file_name().unwrap().to_string_lossy());
+                    let expected_label = settings.display_name(
+                        &hit.name,
+                        hit.is_dir,
+                        associations.resolve(&hit.name),
+                    );
+                    assert_eq!(hit.label, expected_label);
+                }
+            }
+        }
+        for path in marked {
+            unsafe {
+                SetFileAttributesW(PCWSTR(wide_path(&path).as_ptr()), FILE_ATTRIBUTE_NORMAL)
+                    .unwrap();
+            }
+        }
     }
 }

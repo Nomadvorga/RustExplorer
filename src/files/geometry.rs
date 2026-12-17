@@ -403,7 +403,7 @@ impl Metrics {
                         if visible_names.iter().any(|(i, _)| *i == index) {
                             continue;
                         }
-                        let name = &entries[index].name;
+                        let name = &entries[index].label;
                         if visible_names.len() >= 256 || bytes + name.len() > 256 * 1024 {
                             break 'names;
                         }
@@ -756,7 +756,7 @@ fn worker(shared: Arc<Shared>) {
             };
             if let Some(index) = next {
                 let name = if let Some(entries) = &current.request.entries {
-                    &entries[index].name
+                    &entries[index].label
                 } else {
                     &current.request.visible_names[current
                         .request
@@ -832,6 +832,7 @@ mod tests {
                 .map(|i| Entry {
                     path: format!("{i}.txt").into(),
                     name: format!("Документ 東京 unspaced_File_Name_Number_{i:06}.txt"),
+                    label: format!("Документ 東京 unspaced_File_Name_Number_{i:06}.txt"),
                     is_dir: false,
                     attributes: 0,
                     size: 0,
@@ -893,6 +894,52 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         assert_eq!(metrics.shared.measured.load(Ordering::Acquire), before);
         assert!(metrics.shared.sleeping.load(Ordering::Acquire));
+    }
+    #[test]
+    fn streaming_and_settled_geometry_measure_labels_and_reject_old_policy() {
+        let original = "Document.this_is_a_long_registered_extension_that_stays_in_the_real_name";
+        let entries = Arc::new(vec![Entry {
+            path: original.into(),
+            name: original.into(),
+            label: "Doc".into(),
+            is_dir: false,
+            attributes: 0,
+            size: 0,
+            modified: 0,
+        }]);
+        let mut metrics = Metrics::default();
+        let (streamed, _) = metrics.request_streaming(&entries, 0, format(60), 1, vec![0..1]);
+        let start = Instant::now();
+        loop {
+            if let Some(snapshot) = metrics.take(streamed) {
+                if snapshot.names.known() == 1 {
+                    assert_eq!(snapshot.names.value(0), 1);
+                    assert!(!snapshot.complete);
+                    break;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (settled_ticket, _) = metrics.request(&entries, 0, format(60), 1, vec![0..1]);
+        assert_eq!(settled(&metrics, settled_ticket).names.value(0), 1);
+        let (list_ticket, _) = metrics.request(&entries, 0, format(0), 1, vec![0..1]);
+        let short_width = settled(&metrics, list_ticket).names.value(0);
+        assert!(short_width > 4 && short_width < 80);
+        assert_eq!(entries[0].name, original);
+        assert_eq!(entries[0].path, std::path::Path::new(original));
+
+        // A policy/association refresh invalidates the generation before old
+        // cached label metrics can be adopted for an otherwise identical item.
+        let mut expanded = entries.as_ref().clone();
+        expanded[0].label = original.into();
+        let expanded = Arc::new(expanded);
+        let (new_ticket, _) = metrics.request(&expanded, 1, format(60), 1, vec![0..1]);
+        assert_ne!(new_ticket, settled_ticket);
+        assert!(metrics.take(settled_ticket).is_none());
+        assert!(settled(&metrics, new_ticket).names.value(0) > 1);
+        let (wide_ticket, _) = metrics.request(&expanded, 1, format(0), 1, vec![0..1]);
+        assert!(settled(&metrics, wide_ticket).names.value(0) > short_width);
     }
     #[test]
     fn distant_visible_names_precede_the_sequential_scan() {

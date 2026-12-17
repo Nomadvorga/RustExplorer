@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, POINT, RECT},
         Graphics::Gdi::*,
-        Storage::FileSystem::{GetLogicalDrives, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM},
+        Storage::FileSystem::GetLogicalDrives,
         System::Com::CoTaskMemFree,
         UI::{
             Input::KeyboardAndMouse::{
@@ -155,6 +155,7 @@ struct Row {
     quick_access: bool,
     divider: bool,
     open: bool,
+    attributes: Option<u32>,
 }
 
 impl Row {
@@ -170,11 +171,13 @@ impl Row {
             quick_access: false,
             divider: false,
             open: false,
+            attributes: None,
         }
     }
 
     unsafe fn place(path: &str, title: &str) -> Self {
         let mut row = Self::folder(path.into(), title.into(), 0);
+        row.attributes = fs::metadata(path).ok().map(|m| m.file_attributes());
         (row.icon, row.icon_key) = place_icon(path);
         row
     }
@@ -184,7 +187,7 @@ impl Row {
             && (self.path == PC || self.path == NETWORK || self.path == LINUX || self.depth > 0)
     }
 
-    unsafe fn children(&self) -> Vec<Row> {
+    unsafe fn children(&self, settings: crate::options::Settings) -> Vec<Row> {
         if self.path == NETWORK || self.path == LINUX {
             return shell_folders(&self.path, false);
         }
@@ -212,15 +215,14 @@ impl Row {
         if let Ok(entries) = fs::read_dir(&self.path) {
             for entry in entries.flatten() {
                 let Ok(meta) = entry.metadata() else { continue };
-                if meta.is_dir()
-                    && meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)
-                        == 0
-                {
-                    rows.push(Self::folder(
+                if meta.is_dir() && settings.accepts(meta.file_attributes()) {
+                    let mut row = Self::folder(
                         entry.path().to_string_lossy().into_owned(),
                         entry.file_name().to_string_lossy().into_owned(),
                         self.depth + 1,
-                    ));
+                    );
+                    row.attributes = Some(meta.file_attributes());
+                    rows.push(row);
                 }
             }
         }
@@ -231,6 +233,8 @@ impl Row {
 
 #[derive(Default)]
 pub struct Sidebar {
+    settings: crate::options::Settings,
+    rebuilt: bool,
     rows: Vec<Row>,
     folder: Icon,
     hits: Vec<(usize, RECT, RECT)>,
@@ -302,6 +306,67 @@ unsafe fn shell_folders(root: &str, pinned: bool) -> Vec<Row> {
     pins
 }
 impl Sidebar {
+    pub fn with_settings(settings: crate::options::Settings) -> Self {
+        Self {
+            settings,
+            ..Default::default()
+        }
+    }
+    pub fn set_settings(
+        &mut self,
+        settings: crate::options::Settings,
+    ) -> Option<Vec<(String, i32)>> {
+        use crate::options::Key;
+        let mut expanded = None;
+        if [Key::ShowHidden, Key::ShowProtected]
+            .iter()
+            .any(|k| self.settings.value(*k) != settings.value(*k))
+        {
+            expanded = Some(
+                self.rows
+                    .iter()
+                    .filter(|r| r.open)
+                    .map(|r| (r.key.clone(), r.depth))
+                    .collect(),
+            );
+            // Prune newly excluded branches immediately. The worker rebuilds
+            // the same expanded paths to reveal newly admitted descendants.
+            let mut excluded = None;
+            self.rows.retain(|row| {
+                if excluded.is_some_and(|depth| row.depth > depth) {
+                    return false;
+                }
+                excluded = None;
+                if row.attributes.is_some_and(|a| !settings.accepts(a)) {
+                    excluded = Some(row.depth);
+                    return false;
+                }
+                true
+            });
+            self.hits.clear();
+        }
+        self.settings = settings;
+        expanded
+    }
+    pub unsafe fn rebuild_expanded(&mut self, paths: &[(String, i32)]) {
+        self.rows.retain(|row| row.depth == 0);
+        for row in &mut self.rows {
+            row.open = false;
+        }
+        let mut index = 0;
+        while index < self.rows.len() {
+            let row = &self.rows[index];
+            if row.expandable()
+                && paths
+                    .iter()
+                    .any(|(key, depth)| *key == row.key && *depth == row.depth)
+            {
+                self.toggle(index);
+            }
+            index += 1;
+        }
+        self.rebuilt = true;
+    }
     pub fn is_pinned(&self, path: &str) -> bool {
         let key = path_key(path);
         self.rows
@@ -309,6 +374,15 @@ impl Sidebar {
             .any(|row| row.pinned && path_key(&row.path) == key)
     }
     pub fn refresh(&mut self, mut snapshot: Self) -> bool {
+        if snapshot.settings != self.settings {
+            return false;
+        }
+        if snapshot.rebuilt {
+            self.rows = snapshot.rows;
+            self.folder = snapshot.folder;
+            self.hits.clear();
+            return true;
+        }
         if self.rows.is_empty() {
             *self = snapshot;
             return true;
@@ -383,7 +457,7 @@ impl Sidebar {
         }
         pins_changed || drives_changed
     }
-    pub unsafe fn new() -> Self {
+    pub unsafe fn new(settings: crate::options::Settings) -> Self {
         let folder = cached_icon(
             IconKey {
                 path: "stock:folder".into(),
@@ -404,11 +478,15 @@ impl Sidebar {
         if !gallery.icon.0.is_invalid() {
             rows.push(gallery);
         }
-        rows.extend(quick_access().unwrap_or_else(|_| shell_folders(HOME, true)));
+        let mut pins = quick_access().unwrap_or_else(|_| shell_folders(HOME, true));
+        pins.retain(|row| {
+            fs::metadata(&row.path).is_ok_and(|m| settings.accepts(m.file_attributes()))
+        });
+        rows.extend(pins);
         let mut pc = Row::place(PC, "Этот компьютер");
         pc.divider = true;
         pc.open = true;
-        let drives = pc.children();
+        let drives = pc.children(settings);
         rows.push(pc);
         rows.extend(drives);
         rows.push(Row::place(NETWORK, "Сеть"));
@@ -417,6 +495,7 @@ impl Sidebar {
             rows.push(linux);
         }
         Self {
+            settings,
             rows,
             folder,
             hits: Vec::new(),
@@ -524,7 +603,7 @@ impl Sidebar {
             self.rows.drain(index + 1..index + 1 + count);
             self.rows[index].open = false;
         } else {
-            let children = row.children();
+            let children = row.children(self.settings);
             self.rows[index].open = !children.is_empty();
             self.rows.splice(index + 1..index + 1, children);
         }
@@ -949,6 +1028,50 @@ fn path_key(path: &str) -> String {
             .strip_prefix("shell:::")
             .map(|id| format!("::{id}"))
             .unwrap_or(key),
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+    use crate::options::{Key, Settings};
+
+    #[test]
+    fn visibility_change_prunes_whole_branches_and_retains_expansion_paths() {
+        let mut settings = Settings::default();
+        settings.set(Key::ShowHidden, 1);
+        settings.set(Key::ShowProtected, 1);
+        let mut side = Sidebar::with_settings(settings);
+        for (path, depth, attributes, open) in [
+            (PC, 0, None, true),
+            (r"C:\", 1, None, true),
+            (r"C:\hidden", 2, Some(2), true),
+            (r"C:\hidden\ordinary", 3, Some(0), false),
+            (r"C:\visible", 2, Some(0), true),
+            (r"C:\visible\system", 3, Some(4), false),
+            (r"C:\protected", 2, Some(6), false),
+        ] {
+            let mut row = Row::folder(path.into(), path.into(), depth);
+            row.attributes = attributes;
+            row.open = open;
+            side.rows.push(row);
+        }
+        settings.set(Key::ShowHidden, 0);
+        let expanded = side.set_settings(settings).unwrap();
+        assert_eq!(expanded.len(), 4);
+        assert_eq!(
+            side.rows
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            [PC, r"C:\", r"C:\visible", r"C:\visible\system"]
+        );
+        assert!(side.rows[0].open && side.rows[1].open && side.rows[2].open);
+        assert!(
+            !side.refresh(Sidebar::with_settings(Settings::default())),
+            "a stale worker snapshot cannot replace the new policy"
+        );
+        assert!(side.set_settings(settings).is_none());
     }
 }
 unsafe fn quick_access() -> windows::core::Result<Vec<Row>> {

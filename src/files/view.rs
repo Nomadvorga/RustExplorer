@@ -572,7 +572,7 @@ impl Page {
         let found = (0..entries.len())
             .map(|offset| (first + offset) % entries.len())
             .find(|i| {
-                let name = &entries[*i].name;
+                let name = &entries[*i].label;
                 if needle.is_ascii() {
                     name.get(..needle.len())
                         .is_some_and(|s| s.eq_ignore_ascii_case(needle))
@@ -1075,7 +1075,7 @@ impl Page {
                         right: rect.right - self.px(7),
                         bottom: rect.bottom - self.px(2),
                     },
-                    &entry.name,
+                    &entry.label,
                     fg,
                     DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL,
                 );
@@ -1104,7 +1104,7 @@ impl Page {
                             rect.bottom
                         },
                     },
-                    &entry.name,
+                    &entry.label,
                     fg,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
@@ -1393,6 +1393,7 @@ mod tests {
                     .map(|name| Entry {
                         path: name.into(),
                         name: name.into(),
+                        label: name.into(),
                         is_dir: false,
                         attributes: 0,
                         size: 0,
@@ -1632,6 +1633,7 @@ mod tests {
             .map(|name| Entry {
                 path: name.into(),
                 name: name.into(),
+                label: name.into(),
                 is_dir: false,
                 attributes: 0,
                 size: 0,

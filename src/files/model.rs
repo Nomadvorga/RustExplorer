@@ -1,4 +1,5 @@
 //! Background directory enumeration and sorting. No Shell objects enter a row.
+use crate::options::{ExtensionCache, Settings};
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -17,9 +18,8 @@ use windows::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, WPARAM},
         Storage::FileSystem::{
             FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-            GetFullPathNameW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-            FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_FLAGS, FIND_FIRST_EX_LARGE_FETCH,
-            WIN32_FIND_DATAW,
+            GetFullPathNameW, FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_FLAGS,
+            FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
         },
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
@@ -59,7 +59,9 @@ impl Drop for Wake {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
+    /// Original filesystem name; operations must never use the display label.
     pub name: String,
+    pub label: String,
     pub is_dir: bool,
     pub attributes: u32,
     pub size: u64,
@@ -99,6 +101,7 @@ pub struct Model {
     stop: Arc<AtomicBool>,
     notified: Arc<AtomicBool>,
     search: bool,
+    settings: Settings,
 }
 
 impl Default for Model {
@@ -117,6 +120,7 @@ impl Default for Model {
             stop: Arc::new(AtomicBool::new(false)),
             notified: Arc::new(AtomicBool::new(false)),
             search: false,
+            settings: Settings::default(),
         }
     }
 }
@@ -127,6 +131,9 @@ impl Drop for Model {
 }
 
 impl Model {
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
     fn cancel(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(wake) = self.wake.take() {
@@ -158,6 +165,7 @@ impl Model {
         let stop = self.stop.clone();
         let notified = self.notified.clone();
         let sorted = self.sorted;
+        let settings = self.settings;
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event == 0 {
             self.loading = false;
@@ -169,7 +177,9 @@ impl Model {
         let spawn = thread::Builder::new()
             .name("filesystem listing".into())
             .spawn(move || {
-                worker(root, owner, tx, commands, stop, notified, sorted, wake);
+                worker(
+                    root, owner, tx, commands, stop, notified, sorted, wake, settings,
+                );
             });
         if let Err(error) = spawn {
             self.loading = false;
@@ -361,6 +371,7 @@ pub(super) fn wide_path(path: &Path) -> Vec<u16> {
 fn enumerate(
     root: &Path,
     stop: &AtomicBool,
+    settings: Settings,
     mut publish: impl FnMut(Vec<Entry>) -> bool,
 ) -> Result<Vec<Entry>, String> {
     let mut data = WIN32_FIND_DATAW::default();
@@ -383,6 +394,7 @@ fn enumerate(
     let mut entries = Vec::new();
     let mut batch = Vec::with_capacity(BATCH);
     let mut preview_sent = false;
+    let mut extensions = ExtensionCache::default();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(Vec::new());
@@ -394,14 +406,18 @@ fn enumerate(
             .unwrap_or(data.cFileName.len());
         let name = OsString::from_wide(&data.cFileName[..end]);
         let text = name.to_string_lossy();
-        if text != "."
-            && text != ".."
-            && data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0
-        {
+        if text != "." && text != ".." && settings.accepts(data.dwFileAttributes) {
+            let is_dir = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let rule = if is_dir {
+                Default::default()
+            } else {
+                extensions.resolve(&text)
+            };
             let entry = Entry {
                 path: root.join(&name),
+                label: settings.display_name(&text, is_dir, rule).to_owned(),
                 name: text.into_owned(),
-                is_dir: data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                is_dir,
                 attributes: data.dwFileAttributes,
                 size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
                 modified: (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
@@ -436,7 +452,7 @@ fn sort_entries(entries: &mut [Entry], sorted: (SortKey, bool)) {
         .iter()
         .map(|e| {
             (
-                e.name.to_lowercase(),
+                e.label.to_lowercase(),
                 e.path
                     .extension()
                     .unwrap_or_default()
@@ -563,6 +579,7 @@ fn worker(
     notified: Arc<AtomicBool>,
     mut sorted: (SortKey, bool),
     wake: Arc<Wake>,
+    settings: Settings,
 ) {
     let mut watch = crate::find::FolderWatch::new(&root);
     let mut entries = Arc::new(Vec::new());
@@ -576,7 +593,7 @@ fn worker(
             if !first {
                 watch = crate::find::FolderWatch::new(&root);
             }
-            match enumerate(&root, &stop, |mut batch| {
+            match enumerate(&root, &stop, settings, |mut batch| {
                 if !first {
                     return true;
                 }
@@ -719,6 +736,97 @@ mod tests {
         drop(model);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn listing_visibility_and_worker_labels_preserve_original_paths() {
+        use crate::options::Key;
+        use std::{collections::BTreeSet, os::windows::fs::MetadataExt};
+        use windows::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        };
+        let root = fixture();
+        for (name, folder, attributes) in [
+            ("visible.txt", false, 0),
+            ("hidden.txt", false, 2),
+            ("system.txt", false, 4),
+            ("protected.txt", false, 6),
+            (".dotfile", false, 0),
+            ("unknown.reopts_unknown_9c2", false, 0),
+            ("folder.txt", true, 0),
+            ("hidden-folder", true, 2),
+        ] {
+            let path = root.join(name);
+            if folder {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"owned listing policy fixture").unwrap();
+            }
+            if attributes != 0 {
+                unsafe {
+                    SetFileAttributesW(
+                        PCWSTR(wide_path(&path).as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(attributes),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for bits in 0..8 {
+            let mut settings = Settings::default();
+            for (bit, key) in [Key::ShowHidden, Key::ShowProtected, Key::HideExtensions]
+                .into_iter()
+                .enumerate()
+            {
+                settings.set(key, (bits >> bit) & 1);
+            }
+            let entries = enumerate(&root, &AtomicBool::new(false), settings, |_| true).unwrap();
+            let names: BTreeSet<_> = entries.iter().map(|e| e.name.as_str()).collect();
+            let mut expected = BTreeSet::from([
+                "visible.txt",
+                "system.txt",
+                ".dotfile",
+                "unknown.reopts_unknown_9c2",
+                "folder.txt",
+            ]);
+            if bits & 1 != 0 {
+                expected.extend(["hidden.txt", "hidden-folder"]);
+            }
+            if bits & 3 == 3 {
+                expected.insert("protected.txt");
+            }
+            assert_eq!(names, expected, "policy={bits}");
+            for entry in &entries {
+                assert_eq!(entry.path, root.join(&entry.name));
+                assert_eq!(
+                    entry.attributes,
+                    std::fs::metadata(&entry.path).unwrap().file_attributes()
+                );
+                if entry.name == "visible.txt" {
+                    assert_eq!(
+                        entry.label,
+                        if bits & 4 != 0 {
+                            "visible"
+                        } else {
+                            "visible.txt"
+                        }
+                    );
+                }
+                if entry.is_dir || entry.name == ".dotfile" || entry.name.starts_with("unknown.") {
+                    assert_eq!(entry.label, entry.name);
+                }
+            }
+        }
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            unsafe {
+                SetFileAttributesW(
+                    PCWSTR(wide_path(&entry.path()).as_ptr()),
+                    FILE_ATTRIBUTE_NORMAL,
+                )
+                .unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn navigation_cancels_old_batches_and_sort_is_stable_by_path() {
         let root = fixture();
@@ -751,6 +859,7 @@ mod tests {
         .map(|name| Entry {
             path: PathBuf::from(name),
             name: name.into(),
+            label: name.into(),
             is_dir: false,
             attributes: 0,
             size: 0,
@@ -760,6 +869,7 @@ mod tests {
         rows.push(Entry {
             path: PathBuf::from("ZFolder"),
             name: "ZFolder".into(),
+            label: "ZFolder".into(),
             is_dir: true,
             attributes: 0x10,
             size: 0,

@@ -566,6 +566,7 @@ mod tests {
         Entry {
             path: path.into(),
             name: path.into(),
+            label: path.into(),
             is_dir: false,
             attributes: 0x80,
             size: 123,

@@ -378,14 +378,19 @@ impl Preview {
         self.refresh_path(path, id, name, count, preview)
     }
 
-    pub unsafe fn update_paths(&mut self, paths: &[std::path::PathBuf], preview: bool) -> bool {
+    pub unsafe fn update_paths(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        label: &str,
+        preview: bool,
+    ) -> bool {
         let path = (paths.len() == 1).then(|| paths[0].to_string_lossy().into_owned());
         let id = path.clone().unwrap_or_default();
-        let name = paths
-            .first()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = if paths.len() == 1 {
+            label.to_owned()
+        } else {
+            String::new()
+        };
         self.refresh_path(path, id, name, paths.len() as u32, preview)
     }
 
@@ -399,6 +404,8 @@ impl Preview {
     ) -> bool {
         let selection = Selection { count, id, preview };
         let changed = self.selection != selection;
+        let label_changed = self.name != name;
+        self.name = name;
         if changed {
             self.selection = selection;
             self.path = path;
@@ -407,12 +414,11 @@ impl Preview {
                 .shared
                 .generation
                 .store(self.generation, Ordering::Release);
-            self.name = name;
             self.rows.clear();
             self.image = None;
             self.text = None;
         }
-        let mut dirty = changed;
+        let mut dirty = changed || label_changed;
         let mut mailbox = self
             .worker
             .shared

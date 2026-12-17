@@ -49,7 +49,11 @@ struct Snapshot {
     complete: bool,
 }
 
-unsafe fn enumerate(previous: Vec<Entry>, publish: impl Fn(Snapshot) -> bool) -> Result<()> {
+unsafe fn enumerate(
+    previous: Vec<Entry>,
+    settings: options::Settings,
+    publish: impl Fn(Snapshot) -> bool,
+) -> Result<()> {
     let started = Instant::now();
     diagnostics::trace("Gallery collection: begin");
     let previous: HashMap<_, _> = previous
@@ -64,6 +68,7 @@ unsafe fn enumerate(previous: Vec<Entry>, publish: impl Fn(Snapshot) -> bool) ->
     let mut entries = Vec::new();
     let mut enrich = Vec::new();
     let mut known = HashSet::new();
+    let mut extensions = options::ExtensionCache::default();
     loop {
         let mut slot = [None];
         items.Next(&mut slot, None)?;
@@ -77,15 +82,24 @@ unsafe fn enumerate(previous: Vec<Entry>, publish: impl Fn(Snapshot) -> bool) ->
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
-        if !metadata.is_file() {
+        if !metadata.is_file() || !settings.accepts(metadata.file_attributes()) {
             continue;
         }
+        let real_name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let label = settings
+            .display_name(&real_name, false, extensions.resolve(&real_name))
+            .to_owned();
         let stamp = (metadata.last_write_time(), metadata.len());
         if let Some(old) = previous
             .get(&path.to_lowercase())
             .filter(|e| e.stamp == stamp)
         {
-            entries.push(old.clone());
+            let mut old = old.clone();
+            old.name = label;
+            entries.push(old);
             continue;
         }
         let properties = item.cast::<IShellItem2>().ok();
@@ -128,7 +142,7 @@ unsafe fn enumerate(previous: Vec<Entry>, publish: impl Fn(Snapshot) -> bool) ->
             &mut time,
         );
         entries.push(Entry {
-            name: location::name(&item, SIGDN_NORMALDISPLAY).unwrap_or_default(),
+            name: label,
             path,
             date,
             year: time.wYear,
@@ -377,6 +391,15 @@ fn bitmap_bytes(image: &preview::Bitmap) -> usize {
 }
 
 impl Library {
+    pub fn invalidate_options(&mut self, h: HWND) {
+        self.loader = None;
+        self.reload = false;
+        self.plan.clear();
+        // Keep the previous snapshot so every page can remap its selected paths
+        // and visible anchor when the fresh collection is published.
+        self.loaded = false;
+        self.request(h, true);
+    }
     pub fn request(&mut self, h: HWND, force: bool) {
         self.start_workers();
         self.owner = h.0 as usize;
@@ -393,12 +416,13 @@ impl Library {
         self.loader = Some(rx);
         let owner = self.owner;
         let previous = self.entries.clone();
+        let settings = preferences::snapshot();
         let _ = std::thread::Builder::new()
             .name("gallery-collection".into())
             .spawn(move || unsafe {
                 let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                 let result = if initialized {
-                    enumerate(previous, |snapshot| {
+                    enumerate(previous, settings, |snapshot| {
                         if tx.send(Ok(snapshot)).is_err() {
                             return false;
                         }

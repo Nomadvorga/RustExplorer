@@ -365,8 +365,15 @@ unsafe fn rename_item(owner: HWND, path: &str, view: Option<&IFolderView2>) -> R
     // Recent/Favorites wrapper (which need not support filesystem operations).
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
     let place = placement(owner, &path)?;
-    let original =
-        location::name(&item, SIGDN_PARENTRELATIVEEDITING).unwrap_or_else(|| place.display.clone());
+    let original = if crate::files::supports(path) {
+        // Filesystem tabs own their extension policy independently of Explorer.
+        std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+    } else {
+        location::name(&item, SIGDN_PARENTRELATIVEEDITING)
+    }
+    .unwrap_or_else(|| place.display.clone());
     // A hidden extension stays attached to the actual file. When it is visible,
     // select the stem only; folders (including dotted names) select everything.
     let filename = std::path::Path::new(&path)

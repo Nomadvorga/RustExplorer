@@ -2,7 +2,16 @@
 #![allow(unused_must_use)]
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let zero = LRESULT(0);
+    if msg != 0 && msg == preferences::changed_message() {
+        preferences::reload();
+        return zero;
+    }
     match msg {
+        preferences::ASSOCIATIONS => {
+            with(|a| a.pending_associations = true);
+            PostMessageW(Some(h), files::model::READY, WPARAM(0), LPARAM(0));
+            return zero;
+        }
         WM_NCCALCSIZE if w.0 != 0 => {
             if IsZoomed(h).as_bool() {
                 let r = &mut *(l.0 as *mut RECT);
@@ -70,6 +79,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 if !files.page.type_select(letter, &files.model.entries) {
                     return false;
                 }
+                files.cancel_selection_restore();
                 a.tick();
                 InvalidateRect(Some(h), Some(&a.body()), false);
                 true
@@ -163,6 +173,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_ACTIVATE => {
             let active = w.0 & 0xffff != WA_INACTIVE as usize;
+            if active {
+                preferences::reload();
+            }
             if with(|a| a.activate(active)).is_none() {
                 // Modal Shell calls can synchronously change activation during a borrow.
                 PostMessageW(Some(h), SYNC_ACTIVATION, WPARAM(0), LPARAM(0));
@@ -671,6 +684,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
     DefWindowProcW(h, msg, w, l)
 }
 unsafe fn launch() -> Result<()> {
+    let (options_store, settings) = preferences::initialize()?;
     if let Ok(theme) = LoadLibraryW(w!("uxtheme.dll")) {
         if let Some(mode) = GetProcAddress(theme, PCSTR(135 as _)) {
             let prefer: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(mode);
@@ -731,6 +745,10 @@ unsafe fn launch() -> Result<()> {
     let font = paint::font(14 * dpi / 96, false, false);
     SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
     let mut a = App {
+        options_store,
+        settings,
+        pending_options: None,
+        pending_associations: false,
         h,
         edit,
         font,
@@ -740,7 +758,8 @@ unsafe fn launch() -> Result<()> {
         tabs: vec![],
         index: 0,
         closed: vec![],
-        side: sidebar::Sidebar::default(),
+        side: sidebar::Sidebar::with_settings(settings),
+        side_refresh: None,
         library: Default::default(),
         gallery_library: Default::default(),
         preview: preview::Preview::new(),
@@ -791,24 +810,29 @@ unsafe fn launch() -> Result<()> {
     APP.with(|cell| *cell.borrow_mut() = Some(a));
     SetTimer(Some(h), 1, 250, None);
     let (sender, snapshots) = std::sync::mpsc::sync_channel(1);
-    let (stop, shutdown) = std::sync::mpsc::channel::<()>();
+    let (stop, shutdown) = std::sync::mpsc::channel::<Option<Vec<(String, i32)>>>();
+    with(|a| a.side_refresh = Some(stop.clone()));
     let target = h.0 as usize;
     std::thread::spawn(move || {
         if OleInitialize(None).is_err() {
             return;
         }
+        let mut expanded: Option<Vec<(String, i32)>> = None;
         loop {
-            if sender.send(sidebar::Sidebar::new()).is_err() {
+            let mut snapshot = sidebar::Sidebar::new(preferences::snapshot());
+            if let Some(paths) = expanded.take() {
+                snapshot.rebuild_expanded(&paths);
+            }
+            if sender.send(snapshot).is_err() {
                 break;
             }
             if PostMessageW(Some(HWND(target as _)), WM_APP + 41, WPARAM(0), LPARAM(0)).is_err() {
                 break;
             }
-            if !matches!(
-                shutdown.recv_timeout(std::time::Duration::from_secs(5)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                break;
+            match shutdown.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Some(paths)) => expanded = Some(paths),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break,
             }
         }
         OleUninitialize();
@@ -817,6 +841,7 @@ unsafe fn launch() -> Result<()> {
     let _filters = filters::observe(h);
     let _selection_events = observe::start(h);
     let _file_drop = drag_drop::Registration::new(h, files::drop_folder)?;
+    let _association_events = preferences::observe_associations(h);
     ShowWindow(h, SW_SHOW);
     // Shell can activate the host before App is installed. Synchronize the
     // initial title state after showing it as well as on later WM_ACTIVATE.
@@ -990,7 +1015,7 @@ unsafe fn launch() -> Result<()> {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    drop(stop);
+    let _ = stop.send(None);
     APP.with(|a| a.take());
     Ok(())
 }
@@ -1032,8 +1057,10 @@ mod labels;
 mod location;
 mod menus;
 mod observe;
+mod options;
 mod paint;
 mod popup;
+mod preferences;
 mod preview;
 mod scroll;
 mod sidebar;
@@ -1072,6 +1099,10 @@ struct Tab {
     results: Option<find::Search>,
 }
 struct App {
+    options_store: options::Store,
+    settings: options::Settings,
+    pending_options: Option<options::Settings>,
+    pending_associations: bool,
     library: home::Library,
     gallery_library: gallery::Library,
     h: HWND,
@@ -1084,6 +1115,7 @@ struct App {
     index: usize,
     closed: Vec<String>,
     side: sidebar::Sidebar,
+    side_refresh: Option<std::sync::mpsc::Sender<Option<Vec<(String, i32)>>>>,
     preview: preview::Preview,
     buffer: paint::Buffer,
     panel: u8,
@@ -1540,7 +1572,7 @@ impl App {
         let native = files::supports(&dest) || search_parts.is_some();
         let (results, scope, query, title, crumbs, pending) =
             if let Some((query, scope)) = search_parts {
-                let results = find::Search::start(&scope, &query);
+                let results = find::Search::start(&scope, &query, self.settings);
                 let title = format!("Результаты поиска — {query}");
                 let crumbs = vec![(title.clone(), dest.clone())];
                 (Some(results), scope, query, title, crumbs, None)
@@ -1575,6 +1607,7 @@ impl App {
                 std::path::PathBuf::from(if results.is_some() { &scope } else { &dest }),
                 self.h,
                 results.is_some(),
+                self.settings,
             )
         });
         self.tabs.push(Tab {
@@ -1691,6 +1724,13 @@ impl App {
             } else {
                 Vec::new()
             };
+            let label = files
+                .page
+                .selected
+                .first()
+                .and_then(|i| files.model.entries.get(*i))
+                .map(|e| e.label.clone())
+                .unwrap_or_default();
             let can_share = !files.page.selected.is_empty()
                 && files
                     .page
@@ -1718,7 +1758,7 @@ impl App {
             self.selected_size = size;
             self.details_mode = mode;
             let preview_changed =
-                self.panel != 0 && self.preview.update_paths(&paths, self.panel == 2);
+                self.panel != 0 && self.preview.update_paths(&paths, &label, self.panel == 2);
             if changed || preview_changed {
                 self.redraw();
             }
@@ -1879,9 +1919,10 @@ impl App {
                 std::path::PathBuf::from(root),
                 self.h,
                 parts.is_some(),
+                self.settings,
             ));
             if let Some((query, scope)) = parts {
-                t.results = Some(find::Search::start(&scope, &query));
+                t.results = Some(find::Search::start(&scope, &query, self.settings));
                 t.title = format!("Результаты поиска — {query}");
                 t.crumbs = vec![(t.title.clone(), p.clone())];
                 t.scope = scope;

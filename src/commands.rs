@@ -437,9 +437,7 @@ pub unsafe fn run(
         ));
     }
     if action == "options" {
-        std::process::Command::new("control.exe")
-            .arg("folders")
-            .spawn()?;
+        crate::preferences::open(parent)?;
         return Ok(());
     }
     if let Some(i) = action

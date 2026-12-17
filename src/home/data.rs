@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashMap;
-use std::path::Path;
+use std::{os::windows::fs::MetadataExt, path::Path};
 use windows::Win32::System::{Com::*, Time::SystemTimeToTzSpecificLocalTime, Variant::*};
 
 pub struct Entry {
@@ -113,10 +113,11 @@ fn folder_label(path: &str, folder: bool, roots: &[(String, String)]) -> String 
     parent.to_string_lossy().into_owned()
 }
 
-unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
+unsafe fn load(scale: f32, settings: options::Settings) -> Result<Vec<Entry>> {
     let app: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
     let roots = roots();
     let mut entries = Vec::new();
+    let mut extensions = options::ExtensionCache::default();
     for (ns, shared) in [
         (HOME, false),
         ("::{18F546F6-B34B-4B30-B4C6-5E88BED8BD84}", true),
@@ -145,8 +146,25 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
             // This worker-only metadata probe also replaces Path::is_file's
             // probe. Missing/unreadable stamps deliberately disable reuse.
             let metadata = std::fs::metadata(&path).ok();
+            if metadata
+                .as_ref()
+                .is_some_and(|m| !settings.accepts(m.file_attributes()))
+            {
+                continue;
+            }
             let folder = item.IsFolder().unwrap_or_default().as_bool()
                 && !metadata.as_ref().is_some_and(|metadata| metadata.is_file());
+            let label = if folder {
+                name.to_string()
+            } else {
+                let real_name = Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default();
+                settings
+                    .display_name(&real_name, false, extensions.resolve(&real_name))
+                    .to_owned()
+            };
             let image_key = metadata.and_then(|metadata| {
                 Some(ImageKey {
                     path: path.to_ascii_lowercase(),
@@ -164,7 +182,7 @@ unsafe fn load(scale: f32) -> Result<Vec<Entry>> {
                     result
                 });
             entries.push(Entry {
-                name: name.to_string(),
+                name: label,
                 location: folder_label(&path, folder, &roots),
                 path,
                 folder,
@@ -213,6 +231,16 @@ pub struct Library {
 
 pub const READY: u32 = WM_APP + 44;
 impl Library {
+    pub fn invalidate_options(&mut self, h: HWND, scale: f32) {
+        // Disconnect the old generation; an in-flight Shell call cannot publish
+        // stale labels or hidden items into the next snapshot.
+        self.pending = None;
+        self.refresh = None;
+        // Retain the last snapshot until its replacement arrives, including
+        // image ownership and the pages' path-based selection/scroll anchors.
+        self.loaded = false;
+        self.request(h, scale);
+    }
     pub fn request(&mut self, h: HWND, scale: f32) {
         if self.pending.is_some() {
             // A refresh may follow a Shell change while the current snapshot is
@@ -233,6 +261,7 @@ impl Library {
             }
         }
         let owner = h.0 as usize;
+        let settings = preferences::snapshot();
         std::thread::spawn(move || unsafe {
             let publish = |update| {
                 if tx.send(update).is_err() {
@@ -247,7 +276,7 @@ impl Library {
                 return;
             }
             (|| {
-                let entries = match load(scale) {
+                let entries = match load(scale, settings) {
                     Ok(entries) => entries,
                     Err(error) => {
                         publish(Update::Snapshot(Err(error)));

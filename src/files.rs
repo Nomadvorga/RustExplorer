@@ -74,6 +74,7 @@ pub struct State {
     started: std::time::Instant,
     first_batch: bool,
     complete: bool,
+    restore: Option<(std::collections::HashSet<PathBuf>, Option<PathBuf>)>,
 }
 
 pub fn supports(path: &str) -> bool {
@@ -103,8 +104,12 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
 }
 
 impl State {
-    pub fn new(root: PathBuf, owner: HWND, search: bool) -> Self {
+    pub(crate) fn cancel_selection_restore(&mut self) {
+        self.restore = None;
+    }
+    pub fn new(root: PathBuf, owner: HWND, search: bool, settings: options::Settings) -> Self {
         let mut model = model::Model::default();
+        model.set_settings(settings);
         let mut page = view::Page::default();
         page.set_owner(owner);
         if let Some(setting) = folder_view::load(&root.to_string_lossy()) {
@@ -125,7 +130,31 @@ impl State {
             started: std::time::Instant::now(),
             first_batch: true,
             complete: false,
+            restore: None,
         }
+    }
+    pub fn apply_settings(&mut self, owner: HWND, settings: options::Settings, search: bool) {
+        if self.restore.is_none() {
+            self.restore = Some((
+                self.paths().into_iter().collect(),
+                self.page
+                    .cursor
+                    .and_then(|i| self.model.entries.get(i))
+                    .map(|e| e.path.clone()),
+            ));
+        }
+        self.input.cancel();
+        self.page.pause();
+        let root = self.model.root().to_path_buf();
+        self.model.set_settings(settings);
+        if search {
+            self.model.begin_search(root, owner);
+        } else {
+            self.model.navigate(root, owner);
+        }
+        self.page.selected.clear();
+        self.page.cursor = None;
+        self.page.invalidate_layout();
     }
     pub fn paths(&self) -> Vec<PathBuf> {
         self.page
@@ -138,15 +167,18 @@ impl State {
     pub fn receive(&mut self) -> bool {
         // Keep row indices and the rectangle's original selection stable until
         // the pointer gesture ends. The bounded model queue retains updates.
-        if self.input.active() || !self.model.has_updates() {
+        if self.input.active() || self.page.model_updates_frozen() || !self.model.has_updates() {
             return false;
         }
-        let selected = self.paths();
-        let cursor = self
-            .page
-            .cursor
-            .and_then(|i| self.model.entries.get(i))
-            .map(|e| e.path.clone());
+        let (selected, cursor) = self.restore.clone().unwrap_or_else(|| {
+            (
+                self.paths().into_iter().collect(),
+                self.page
+                    .cursor
+                    .and_then(|i| self.model.entries.get(i))
+                    .map(|e| e.path.clone()),
+            )
+        });
         if !self.model.receive() {
             return false;
         }
@@ -168,13 +200,12 @@ impl State {
             self.complete = true;
         }
         if !selected.is_empty() {
-            let paths: std::collections::HashSet<_> = selected.into_iter().collect();
             self.page.selected = self
                 .model
                 .entries
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| paths.contains(&e.path).then_some(i))
+                .filter_map(|(i, e)| selected.contains(&e.path).then_some(i))
                 .collect();
         } else {
             self.page.selected.clear();
@@ -182,16 +213,22 @@ impl State {
         self.page.selected.retain(|i| *i < self.model.entries.len());
         self.page.cursor =
             cursor.and_then(|path| self.model.entries.iter().position(|e| e.path == path));
+        if !self.model.loading {
+            self.restore = None;
+        }
         true
     }
     fn append_search(&mut self, entries: Vec<model::Entry>, complete: bool) {
         self.input.cancel();
-        let selected: std::collections::HashSet<_> = self.paths().into_iter().collect();
-        let cursor = self
-            .page
-            .cursor
-            .and_then(|i| self.model.entries.get(i))
-            .map(|e| e.path.clone());
+        let (selected, cursor) = self.restore.clone().unwrap_or_else(|| {
+            (
+                self.paths().into_iter().collect(),
+                self.page
+                    .cursor
+                    .and_then(|i| self.model.entries.get(i))
+                    .map(|e| e.path.clone()),
+            )
+        });
         self.model.append_search(entries, complete);
         self.page.invalidate_layout();
         if selected.is_empty() {
@@ -207,6 +244,9 @@ impl State {
         }
         self.page.cursor =
             cursor.and_then(|path| self.model.entries.iter().position(|e| e.path == path));
+        if complete {
+            self.restore = None;
+        }
     }
     fn save(&self) {
         folder_view::save(
@@ -220,10 +260,24 @@ impl State {
 }
 
 impl App {
+    pub(crate) fn files_pointer_active(&self) -> bool {
+        self.tabs.iter().any(|t| {
+            t.files
+                .as_ref()
+                .is_some_and(|f| f.input.active() || f.page.model_updates_frozen())
+        })
+    }
     pub fn on_files(&self) -> bool {
         self.tabs.get(self.index).is_some_and(|t| t.files.is_some())
     }
     pub unsafe fn files_pump(&mut self) {
+        if !self.files_pointer_active() {
+            if let Some(settings) = self.pending_options.take() {
+                self.apply_options(settings);
+            } else if self.pending_associations {
+                self.apply_options(self.settings);
+            }
+        }
         let mut changed = false;
         let mut searching = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -244,6 +298,7 @@ impl App {
                             .map(|e| model::Entry {
                                 path: e.path,
                                 name: e.name,
+                                label: e.label,
                                 is_dir: e.is_dir,
                                 attributes: e.attributes,
                                 size: e.size,
@@ -314,6 +369,7 @@ impl App {
     }
     pub unsafe fn files_select(&mut self, index: Option<usize>, ctrl: bool, shift: bool) {
         if let Some(files) = &mut self.tabs[self.index].files {
+            files.restore = None;
             files
                 .page
                 .click(index, ctrl, shift, files.model.entries.len());
@@ -331,6 +387,7 @@ impl App {
             return false;
         }
         let files = self.tabs[self.index].files.as_mut().unwrap();
+        files.restore = None;
         files.input.press(
             &mut files.page,
             point,
@@ -510,10 +567,13 @@ impl App {
             }
             return true;
         }
-        let handled = self.tabs[self.index]
-            .files
-            .as_mut()
-            .is_some_and(|f| f.page.key(key.0, ctrl, shift, f.model.entries.len()));
+        let handled = self.tabs[self.index].files.as_mut().is_some_and(|f| {
+            let handled = f.page.key(key.0, ctrl, shift, f.model.entries.len());
+            if handled {
+                f.restore = None;
+            }
+            handled
+        });
         if handled {
             self.tick();
             InvalidateRect(Some(self.h), Some(&self.body()), false);
@@ -537,7 +597,7 @@ impl App {
                 bottom: (rect.top + self.px(26)).min(rect.bottom),
                 ..rect
             },
-            entry.name.clone(),
+            entry.label.clone(),
             entry.is_dir,
         ))
     }
@@ -618,6 +678,77 @@ mod path_tests {
         assert!(!supports(crate::HOME));
         assert!(!supports("shell:Downloads"));
         assert!(!supports("search-ms:query=needle"));
+    }
+
+    #[test]
+    fn options_restart_restores_paths_after_partial_listing_and_search_batches() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join("opencode").join(format!(
+            "rustexplorer-options-state-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..600 {
+            std::fs::write(
+                root.join(format!("item-{i:04}.txt")),
+                b"owned state fixture",
+            )
+            .unwrap();
+        }
+        let mut settings = options::Settings::default();
+        settings.set(options::Key::HideExtensions, 0);
+        let mut state = State::new(root.clone(), HWND::default(), false, settings);
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.model.loading {
+                state.receive();
+                assert!(Instant::now() < deadline, "listing did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut state);
+        let selected = [root.join("item-0002.txt"), root.join("item-0599.txt")];
+        for path in &selected {
+            state.page.selected.insert(
+                state
+                    .model
+                    .entries
+                    .iter()
+                    .position(|e| &e.path == path)
+                    .unwrap(),
+            );
+        }
+        state.page.cursor = Some(599);
+        settings.set(options::Key::HideExtensions, 1);
+        state.apply_settings(HWND::default(), settings, false);
+        assert!(state.model.entries.is_empty());
+        wait(&mut state);
+        assert_eq!(state.paths(), selected);
+        assert_eq!(
+            state.model.entries[state.page.cursor.unwrap()].path,
+            selected[1]
+        );
+        assert_eq!(state.model.entries[599].name, "item-0599.txt");
+        assert_eq!(state.model.entries[599].label, "item-0599");
+        let rows = state.model.entries.clone();
+        state.apply_settings(HWND::default(), settings, true);
+        state.append_search(vec![rows[2].clone()], false);
+        assert_eq!(state.paths(), [selected[0].clone()]);
+        assert!(state.restore.is_some());
+        state.append_search(vec![rows[599].clone()], true);
+        assert_eq!(state.paths(), selected);
+        assert_eq!(
+            state.model.entries[state.page.cursor.unwrap()].path,
+            selected[1]
+        );
+        assert!(state.restore.is_none());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -803,6 +934,7 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
                 }
                 f.page.invalidate_layout();
             } else if matches!(action, "selectall" | "deselect" | "invert") {
+                f.restore = None;
                 f.page.selected = (0..f.model.entries.len())
                     .filter(|i| match action {
                         "selectall" => true,
@@ -849,9 +981,7 @@ pub(crate) unsafe fn command(owner: HWND, action: &str, point: POINT) -> Result<
         return Ok(());
     }
     if action == "options" {
-        std::process::Command::new("control.exe")
-            .arg("folders")
-            .spawn()?;
+        preferences::open(owner)?;
         return Ok(());
     }
     if action == "undo" && undo::undo()? {

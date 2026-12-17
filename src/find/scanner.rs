@@ -6,9 +6,8 @@ use windows::{
         Foundation::HANDLE,
         Storage::FileSystem::{
             FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_FLAGS, FIND_FIRST_EX_LARGE_FETCH,
-            WIN32_FIND_DATAW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_FLAGS,
+            FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
         },
     },
 };
@@ -81,7 +80,7 @@ pub(super) fn search(root: &Path, needle: &str, output: &Output) {
                 continue;
             };
             let attr = entry.dwFileAttributes;
-            if attr & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+            if !output.settings.accepts(attr) {
                 continue;
             }
             let len = entry
@@ -98,6 +97,7 @@ pub(super) fn search(root: &Path, needle: &str, output: &Output) {
             if name.to_lowercase().contains(needle) {
                 let hit = Hit {
                     path: child.clone(),
+                    label: name.to_string(),
                     name: name.into_owned(),
                     is_dir: attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                     attributes: attr,
@@ -111,6 +111,7 @@ pub(super) fn search(root: &Path, needle: &str, output: &Output) {
             }
             if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0
                 && attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                && output.settings.search_descends(attr)
                 && !output.cancelled()
             {
                 if let Some(dir) = Directory::open(&child) {
@@ -138,7 +139,8 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use windows::Win32::Storage::FileSystem::{
-        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM,
+        FILE_FLAGS_AND_ATTRIBUTES,
     };
 
     struct Fixture {
@@ -223,11 +225,12 @@ mod tests {
 
     fn collect_hits(root: &Path, needle: &str) -> Vec<Hit> {
         let (tx, rx) = sync_channel(2);
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(AtomicU8::new(0)),
-        };
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU8::new(0)),
+            super::super::test_settings(),
+        );
         let worker_root = root.to_path_buf();
         let needle = needle.to_owned();
         let worker = std::thread::spawn(move || search(&worker_root, &needle, &output));
@@ -312,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_system_subtrees_are_pruned_but_explicit_hidden_root_is_searched() {
+    fn hidden_subtrees_are_pruned_system_only_is_visible_and_explicit_hidden_root_is_searched() {
         let mut fixture = Fixture::new();
         fixture.file("visible-match.txt");
         fixture.file("hidden-file-match.txt");
@@ -325,7 +328,11 @@ mod tests {
         fixture.mark("system-dir", FILE_ATTRIBUTE_SYSTEM);
         assert_eq!(
             collect(&fixture.root, "match"),
-            paths(&["visible-match.txt"])
+            paths(&[
+                "visible-match.txt",
+                "system-file-match.txt",
+                "system-dir/match.txt"
+            ])
         );
         assert_eq!(
             collect(&fixture.root.join("hidden-dir"), "match"),
@@ -369,11 +376,12 @@ mod tests {
         }
         let (tx, rx) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
-        let output = Output {
+        let output = Output::new(
             tx,
-            stop: stop.clone(),
-            state: Arc::new(AtomicU8::new(0)),
-        };
+            stop.clone(),
+            Arc::new(AtomicU8::new(0)),
+            super::super::test_settings(),
+        );
         let root = fixture.root.clone();
         let (finished_tx, finished_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {

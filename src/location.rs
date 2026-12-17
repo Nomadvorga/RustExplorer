@@ -202,7 +202,27 @@ pub fn parent(path: &str) -> Option<String> {
 }
 
 pub unsafe fn subfolders(path: &str) -> Vec<(String, String)> {
+    use std::os::windows::fs::MetadataExt;
     use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    let settings = crate::preferences::snapshot();
+    if crate::files::supports(path) {
+        let mut entries = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                (metadata.is_dir() && settings.accepts(metadata.file_attributes())).then(|| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path().to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| StrCmpLogicalW(&HSTRING::from(&a.0), &HSTRING::from(&b.0)).cmp(&0));
+        return entries;
+    }
     let mut entries = Vec::new();
     let Some(items) = item(path).and_then(|i| {
         i.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
@@ -226,6 +246,11 @@ pub unsafe fn subfolders(path: &str) -> Vec<(String, String)> {
             name(&child, SIGDN_NORMALDISPLAY),
             name(&child, SIGDN_FILESYSPATH).or_else(|| name(&child, SIGDN_DESKTOPABSOLUTEPARSING)),
         ) {
+            if crate::files::supports(&target)
+                && !std::fs::metadata(&target).is_ok_and(|m| settings.accepts(m.file_attributes()))
+            {
+                continue;
+            }
             entries.push((title, target));
         }
     }

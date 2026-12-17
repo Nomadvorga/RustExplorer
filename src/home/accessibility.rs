@@ -1324,7 +1324,7 @@ unsafe fn capture_files(a: &App, hwnd: HWND) -> Option<(usize, Snapshot)> {
             key: Key::Item(path.clone()),
             parent: Key::Files,
             id: 0,
-            name: entry.name.clone(),
+            name: entry.label.clone(),
             description: path,
             rect: screen(clipped),
             selected: files.page.selected.contains(index),
