@@ -58,6 +58,7 @@ pub unsafe fn geometry_probe(out: &std::path::Path, windowed: bool) {
         };
                     Entry {
                         path: out.join("synthetic").join(&name),
+                        label: name.clone(),
                         name,
                         is_dir: false,
                         attributes: 0,
@@ -81,8 +82,8 @@ pub unsafe fn geometry_probe(out: &std::path::Path, windowed: bool) {
         );
         GdiFlush();
     };
-    // Match every original settled rectangle, not just an extraction or status
-    // flag. The original synchronous implementation is confined to 51 names.
+    // Equal name/label fixtures preserve the published .3 filename baseline.
+    // Its independent synchronous implementation is confined to 51 names.
     let small = fixture(51);
     let mut small_page = Page::default();
     for scale in [1., 1.5] {
@@ -526,6 +527,7 @@ unsafe fn geometry_native(dc: HDC, out: &std::path::Path) -> (usize, usize, i32)
             .map(|(i, name)| Entry {
                 path: name.into(),
                 name: name.clone(),
+                label: name.clone(),
                 is_dir: i < 2,
                 attributes: if i < 2 { 16 } else { 0 },
                 size: 0,

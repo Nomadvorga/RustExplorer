@@ -78,7 +78,9 @@ mod files {
         #[derive(Clone)]
         pub struct Entry {
             pub path: std::path::PathBuf,
+            // Keep operation identity separate from the current display policy.
             pub name: String,
+            pub label: String,
             pub is_dir: bool,
             pub attributes: u32,
             pub size: u64,

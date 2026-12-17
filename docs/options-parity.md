@@ -69,7 +69,7 @@ Reference root: `C:\Users\PC\RustExplorer-References\parity-20261217` (read-only
 
 The RustyFiles reference snapshot (`8cf5c754`) was read-only. No reference builds, runs or mutations were performed. Matching the reference's hidden/system semantics is not a substitute for an additional original-Explorer fixture experiment.
 
-## Validation and reproduction
+## Original integration validation and reproduction
 
 All application builds and checks use an external target directory; primary compiled sources and the release version are untouched:
 
@@ -115,14 +115,18 @@ The standalone module checks remain available through `tools/options-check.ps1 -
 
 DPI/high-contrast, screen-reader pattern fidelity, other Windows versions, live Everything service behavior, full Home/Gallery interaction, and arbitrary virtual namespaces remain outside the verified scope. The integration GUI run covers filesystem/search behavior; expanded sidebar refresh is covered by the unit test rather than a separate GUI traversal. Disabled keys must stay disabled until their host behavior and application checks are complete.
 
-## Combined v0.1.4.7 validation
+## Combined integration on v0.1.4.7
 
 The release unit suite for the combined source passed **77 tests, 0 failed, 5 ignored**. This includes an additional real GDI worker test covering short display labels with long unchanged real names, streaming and settled measurement, icon wrapping, List width, and rejection of the previous policy ticket. The two existing probe-only dead-code warnings remain; there are no new compiler warnings.
 
 The combined binary passed 65 Options GUI assertions (including five new scrollbar-capture and association-deferral assertions), 65 native-file assertions, 26 rectangle assertions, 25 instant-scroll assertions and 854 zoom/persistence assertions: **1,035 GUI assertions, 0 failed**. All 392 standard-density comparison rows still have zero width, height, column-pitch and row-pitch error. Standalone checks passed 13 logic/storage tests and the explicitly invoked native test with five property-sheet scenarios. Evidence is under `C:\Users\PC\RustExplorer-References\parity-20261217\options-base-{combined,capture,native}`. The initial 60-assertion Options run was extended and rerun; the other suites used the same binary.
 
-## Merge notes
+The independent focused source proof passed **168 checks and 1,454 exact rectangle comparisons**: 1,326 published `.3` baseline rectangles across 26 states and 128 label-policy rectangles. It exercises both measurement sources, policy-ticket invalidation, held coordinates, anchors and original parsing identities. Its 100,000-entry in-memory cases stop with partial geometry and verify worker sleep. Maximum observed geometry scheduling/adoption was 0.0959 ms; these bounded DIB observations do not measure full settlement, physical frame latency or disk enumeration. Evidence and reproduction: `C:\Users\PC\RustExplorer-References\parity-20261217\options-geometry-labels\geometry-label-handoff.md` (`validation-03`).
 
-Merge this local integration after the root-owned OLE .4 input work. No changes are made to `src/newdrag_drop.rs`, Cargo files, version metadata, tags or publication. Expected overlap includes application construction/message routing and filesystem input/pumping in `src/main.rs` / `src/files.rs`, plus root-owned sidebar work in `src/sidebar.rs`.
+The final v0.1.4.8 PE build repeated all **77 release tests**, then passed **65 Options and 65 native-file GUI assertions**. The final-build evidence is under `release-0.1.4.8-final-hidden` beside the other parity artifacts.
 
-Keep both sets of behavior when resolving overlap: options snapshots on new tabs, modal Options outside App borrows, deferred options during pointer gestures, path-based restoration, queue-draining freeze, and READY posts on release/cancel. The change does not replace or reset the mode/zoom persistence introduced in .2.
+## Integration notes
+
+The integration preserves asynchronous geometry and both left- and right-button OLE from v0.1.4.7. Application construction/message routing, filesystem input/pumping and sidebar visibility use the same preference snapshot.
+
+New tabs receive the current options snapshot; modal Options opens outside App borrows. Pending options and queue draining share the pointer/scrollbar/OLE freeze, then restore selection by full path after READY posts on release/cancel. The change does not replace or reset the mode/zoom persistence introduced in .2.
