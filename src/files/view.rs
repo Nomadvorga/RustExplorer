@@ -309,6 +309,96 @@ impl Page {
     pub fn scroll_to(&mut self, percent: f64) {
         self.scroll = self.limit * percent.clamp(0., 100.) / 100.;
     }
+    pub fn content_point(&self, point: POINT) -> POINT {
+        let offset = self.scroll.round() as i32;
+        POINT {
+            x: point.x + if self.horizontal() { offset } else { 0 },
+            y: point.y + if self.horizontal() { 0 } else { offset },
+        }
+    }
+    pub fn scroll_gesture(&mut self, point: POINT) -> bool {
+        let (position, first, last) = if self.horizontal() {
+            (point.x, self.content.left, self.content.right)
+        } else {
+            (point.y, self.content.top, self.content.bottom)
+        };
+        let direction = if position < first {
+            1
+        } else if position >= last {
+            -1
+        } else {
+            0
+        };
+        self.wheel(direction * 40)
+    }
+    pub fn viewport_rectangle(&self, start: POINT, end: POINT) -> RECT {
+        let offset = self.scroll.round() as i32;
+        let x = if self.horizontal() { offset } else { 0 };
+        let y = if self.horizontal() { 0 } else { offset };
+        RECT {
+            left: start.x.min(end.x) - x,
+            top: start.y.min(end.y) - y,
+            right: start.x.max(end.x) - x,
+            bottom: start.y.max(end.y) - y,
+        }
+    }
+    pub fn intersecting(&self, start: POINT, end: POINT) -> BTreeSet<usize> {
+        // Restrict work to the rows and columns touched by the rectangle. A
+        // small rectangle in a million-item folder never scans that folder.
+        let bounds = self.viewport_rectangle(start, end);
+        let left = start.x.min(end.x);
+        let right = start.x.max(end.x);
+        let top = start.y.min(end.y);
+        let bottom = start.y.max(end.y);
+        if self.count == 0
+            || right <= self.content.left
+            || bottom <= self.content.top
+            || bounds.right <= bounds.left
+            || bounds.bottom <= bounds.top
+        {
+            return BTreeSet::new();
+        }
+        let from_col = ((left - self.content.left).max(0) / self.cell.max(1)) as usize;
+        let to_col = ((right - self.content.left - 1).max(0) / self.cell.max(1)) as usize;
+        let row_at = |y: i32| {
+            let relative = (y - self.content.top).max(0) as i64;
+            if self.mode == 1 {
+                self.row_offsets
+                    .partition_point(|offset| *offset <= relative)
+                    .saturating_sub(1)
+            } else {
+                relative as usize / self.row.max(1) as usize
+            }
+        };
+        // Content tiles can overlap the next row by a pixel. The final exact
+        // bounds check also excludes the gaps between icon cells and columns.
+        let from_row = row_at(top).saturating_sub(1);
+        let to_row = row_at(bottom - 1);
+        let mut selected = BTreeSet::new();
+        let rows = if self.horizontal() {
+            self.rows_per_column
+        } else {
+            self.count.div_ceil(self.columns)
+        };
+        for row in from_row..=to_row.min(rows.saturating_sub(1)) {
+            for column in from_col..=to_col.min(self.columns - 1) {
+                let index = if self.horizontal() {
+                    column * self.rows_per_column + row
+                } else {
+                    row * self.columns + column
+                };
+                if self.item_rect(index).is_some_and(|item| {
+                    item.right > bounds.left
+                        && item.left < bounds.right
+                        && item.bottom > bounds.top
+                        && item.top < bounds.bottom
+                }) {
+                    selected.insert(index);
+                }
+            }
+        }
+        selected
+    }
     pub fn pause(&mut self) {
         self.release();
     }
@@ -1114,6 +1204,161 @@ mod tests {
             DeleteObject(font.into());
             DeleteDC(dc);
         }
+    }
+    #[test]
+    fn rectangle_selection_handles_scrolling_and_modifier_combinations() {
+        use super::super::input::{Input, Movement};
+        let mut page = Page::default();
+        page.body = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 700,
+        };
+        page.count = 1_000_000;
+        page.layout();
+        let mut gesture = Input::default();
+        let start = POINT { x: 20, y: 31 };
+        let end = POINT { x: 90, y: 100 };
+        gesture.press(&mut page, start, None, false, false, 1_000_000);
+        assert!(matches!(
+            gesture.move_to(&mut page, end, (4, 4), 1_000_000),
+            Movement::Changed
+        ));
+        assert_eq!(page.selected, BTreeSet::from([0, 1, 2]));
+        gesture.finish(&mut page, 1_000_000);
+        page.click(Some(5), true, false, 1_000_000);
+        gesture.press(&mut page, start, None, true, false, 1_000_000);
+        gesture.move_to(&mut page, end, (4, 4), 1_000_000);
+        assert_eq!(page.selected, BTreeSet::from([5]));
+        gesture.finish(&mut page, 1_000_000);
+        gesture.press(&mut page, start, None, false, true, 1_000_000);
+        gesture.move_to(&mut page, end, (4, 4), 1_000_000);
+        assert_eq!(page.selected, BTreeSet::from([0, 1, 2, 5]));
+        gesture.finish(&mut page, 1_000_000);
+        page.scroll = 280.;
+        let start = page.content_point(start);
+        let end = page.content_point(end);
+        assert_eq!(page.intersecting(start, end), BTreeSet::from([10, 11, 12]));
+    }
+    #[test]
+    fn clicking_a_selected_file_keeps_the_group_until_drag_or_release() {
+        use super::super::input::{Input, Movement};
+        let mut page = Page::default();
+        page.selected = BTreeSet::from([2, 5, 8]);
+        let mut gesture = Input::default();
+        let point = POINT { x: 40, y: 60 };
+        gesture.press(&mut page, point, Some(5), false, false, 100);
+        assert_eq!(page.selected.len(), 3);
+        assert!(matches!(
+            gesture.move_to(&mut page, POINT { x: 41, y: 61 }, (4, 4), 100),
+            Movement::Idle
+        ));
+        assert!(matches!(
+            gesture.move_to(&mut page, POINT { x: 70, y: 80 }, (4, 4), 100),
+            Movement::Transfer
+        ));
+        assert_eq!(page.selected, BTreeSet::from([2, 5, 8]));
+        assert!(!gesture.finish(&mut page, 100));
+        gesture.press(&mut page, point, Some(5), false, false, 100);
+        gesture.finish(&mut page, 100);
+        assert_eq!(page.selected, BTreeSet::from([5]));
+    }
+    #[test]
+    fn list_rectangles_follow_horizontal_scroll_and_exclude_column_gaps() {
+        let mut page = Page::default();
+        page.body = RECT {
+            right: 1000,
+            bottom: 240,
+            ..Default::default()
+        };
+        page.count = 1_000_000;
+        page.set_mode(3, 16);
+        page.scroll = f64::from(page.cell * 100);
+        let index = page.rows_per_column * 100 + 2;
+        let item = page.item_rect(index).unwrap();
+        assert_eq!(item.left, page.content.left);
+        let start = page.content_point(POINT {
+            x: item.left + 2,
+            y: item.top + 2,
+        });
+        let end = page.content_point(POINT {
+            x: item.left + 12,
+            y: item.top + 12,
+        });
+        assert_eq!(page.intersecting(start, end), BTreeSet::from([index]));
+        let start = page.content_point(POINT {
+            x: item.right + 1,
+            y: item.top + 2,
+        });
+        let end = page.content_point(POINT {
+            x: item.right + 5,
+            y: item.top + 12,
+        });
+        assert!(page.intersecting(start, end).is_empty());
+        let old = page.scroll;
+        assert!(page.scroll_gesture(POINT {
+            x: page.content.right + 1,
+            y: item.top
+        }));
+        assert!(page.scroll > old);
+        assert!(!page.scroll_gesture(POINT {
+            x: item.left,
+            y: page.content.bottom + 20
+        }));
+    }
+    #[test]
+    fn rectangle_selection_uses_wrapped_item_heights_instead_of_row_pitch() {
+        let mut page = Page::default();
+        page.body = RECT {
+            right: 420,
+            bottom: 300,
+            ..Default::default()
+        };
+        page.count = 100;
+        page.set_mode(1, 96);
+        page.lines = vec![1; 100];
+        page.lines[3] = 4;
+        page.rows_measured = None;
+        page.layout_measured = None;
+        page.layout();
+        assert_eq!(page.columns, 3);
+        let tall = page.item_rect(3).unwrap();
+        let short = page.item_rect(4).unwrap();
+        assert!(tall.bottom > short.bottom + 30);
+        let start = POINT {
+            x: short.left + 2,
+            y: short.bottom + 2,
+        };
+        let end = POINT {
+            x: short.left + 12,
+            y: short.bottom + 12,
+        };
+        assert!(page.intersecting(start, end).is_empty());
+        assert_eq!(
+            page.intersecting(
+                POINT {
+                    x: tall.left + 2,
+                    ..start
+                },
+                POINT {
+                    x: tall.left + 12,
+                    ..end
+                }
+            ),
+            BTreeSet::from([3])
+        );
+        page.scroll = 200.;
+        let item = page.item_rect(6).unwrap();
+        let start = page.content_point(POINT {
+            x: item.left + 2,
+            y: item.top + 2,
+        });
+        let end = page.content_point(POINT {
+            x: item.left + 12,
+            y: item.top + 12,
+        });
+        assert_eq!(page.intersecting(start, end), BTreeSet::from([6]));
     }
     #[test]
     fn typing_selects_prefixes_and_repeated_letters_cycle() {

@@ -10,6 +10,7 @@ use windows::Win32::{
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
 };
 
+mod input;
 mod media;
 pub mod model;
 pub(crate) mod undo;
@@ -33,6 +34,7 @@ pub struct State {
     pub model: model::Model,
     pub page: view::Page,
     pub header: usize,
+    input: input::Input,
     started: std::time::Instant,
     first_batch: bool,
     complete: bool,
@@ -83,6 +85,7 @@ impl State {
             model,
             page,
             header: 0,
+            input: input::Input::default(),
             started: std::time::Instant::now(),
             first_batch: true,
             complete: false,
@@ -97,7 +100,9 @@ impl State {
             .collect()
     }
     pub fn receive(&mut self) -> bool {
-        if !self.model.has_updates() {
+        // Keep row indices and the rectangle's original selection stable until
+        // the pointer gesture ends. The bounded model queue retains updates.
+        if self.input.active() || !self.model.has_updates() {
             return false;
         }
         let selected = self.paths();
@@ -144,6 +149,7 @@ impl State {
         true
     }
     fn append_search(&mut self, entries: Vec<model::Entry>, complete: bool) {
+        self.input.cancel();
         let selected: std::collections::HashSet<_> = self.paths().into_iter().collect();
         let cursor = self
             .page
@@ -188,6 +194,9 @@ impl App {
             let Some(files) = &mut tab.files else {
                 continue;
             };
+            if files.input.active() {
+                continue;
+            }
             let mut update = files.receive();
             if let Some(search) = &mut tab.results {
                 let hits = search.drain(512);
@@ -230,11 +239,14 @@ impl App {
         }
     }
     pub unsafe fn files_pause(&mut self) {
+        KillTimer(Some(self.h), 12);
         for tab in &mut self.tabs {
             if let Some(files) = &mut tab.files {
                 files.page.pause();
+                files.input.cancel();
             }
         }
+        PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
     }
     pub unsafe fn files_wheel(&mut self, delta: i32, zoom: bool) {
         let Some(files) = &mut self.tabs[self.index].files else {
@@ -259,6 +271,109 @@ impl App {
         }
         self.tick();
         InvalidateRect(Some(self.h), Some(&self.body()), false);
+    }
+    pub unsafe fn files_press(&mut self, point: POINT, ctrl: bool, shift: bool) -> bool {
+        if !self.on_files() || !inside(self.body(), point) {
+            return false;
+        }
+        let hit = self.hit(point);
+        let index = hit.strip_prefix("file:item:").and_then(|n| n.parse().ok());
+        if index.is_none() && hit != "file:background" {
+            return false;
+        }
+        let files = self.tabs[self.index].files.as_mut().unwrap();
+        files.input.press(
+            &mut files.page,
+            point,
+            index,
+            ctrl,
+            shift,
+            files.model.entries.len(),
+        );
+        self.focus_area = FocusArea::Files;
+        self.mouse = point;
+        self.pressed = "file:gesture".into();
+        SetFocus(Some(self.h));
+        SetCapture(self.h);
+        SetTimer(Some(self.h), 12, 60, None);
+        self.tick();
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+        true
+    }
+    pub unsafe fn files_move(&mut self, point: POINT) -> bool {
+        let Some(files) = self.tabs[self.index].files.as_mut() else {
+            return false;
+        };
+        if !files.input.active() {
+            return false;
+        }
+        self.mouse = point;
+        match files.input.move_to(
+            &mut files.page,
+            point,
+            (
+                GetSystemMetrics(SM_CXDRAG).max(1),
+                GetSystemMetrics(SM_CYDRAG).max(1),
+            ),
+            files.model.entries.len(),
+        ) {
+            input::Movement::Transfer => {
+                self.pressed.clear();
+                KillTimer(Some(self.h), 12);
+                PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
+                true
+            }
+            input::Movement::Changed => {
+                self.tick();
+                InvalidateRect(Some(self.h), Some(&self.body()), false);
+                true
+            }
+            input::Movement::Idle => true,
+        }
+    }
+    pub unsafe fn files_auto_scroll(&mut self) {
+        let Some(files) = &mut self.tabs[self.index].files else {
+            KillTimer(Some(self.h), 12);
+            return;
+        };
+        if !files.input.active() {
+            KillTimer(Some(self.h), 12);
+            return;
+        }
+        if !files.input.rectangle() || !files.page.scroll_gesture(self.mouse) {
+            return;
+        }
+        files.input.move_to(
+            &mut files.page,
+            self.mouse,
+            (0, 0),
+            files.model.entries.len(),
+        );
+        self.tick();
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+    }
+    pub unsafe fn files_release(&mut self) -> bool {
+        let Some(files) = &mut self.tabs[self.index].files else {
+            return false;
+        };
+        if !files
+            .input
+            .finish(&mut files.page, files.model.entries.len())
+        {
+            return false;
+        }
+        KillTimer(Some(self.h), 12);
+        PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
+        self.tick();
+        InvalidateRect(Some(self.h), Some(&self.body()), false);
+        true
+    }
+    pub unsafe fn files_cancel_gesture(&mut self) {
+        if let Some(files) = &mut self.tabs[self.index].files {
+            files.input.cancel();
+        }
+        KillTimer(Some(self.h), 12);
+        PostMessageW(Some(self.h), model::READY, WPARAM(0), LPARAM(0));
     }
     pub unsafe fn files_open(&mut self, index: usize, new_tab: bool) {
         let entry = self
@@ -307,6 +422,14 @@ impl App {
         }
     }
     pub unsafe fn files_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        if key == VK_ESCAPE && self.tab().files.as_ref().is_some_and(|f| f.input.active()) {
+            self.files_cancel_gesture();
+            self.pressed.clear();
+            KillTimer(Some(self.h), 12);
+            ReleaseCapture();
+            InvalidateRect(Some(self.h), Some(&self.body()), false);
+            return true;
+        }
         if key == VK_RETURN {
             if let Some(i) = self.tab().files.as_ref().and_then(|f| f.page.cursor) {
                 self.files_open(i, false);
@@ -359,6 +482,9 @@ impl App {
             self.focus_area == FocusArea::Files,
         );
         self.hits.extend(hits);
+        files
+            .input
+            .paint(&files.page, dc, body, self.dark, self.accent);
         if self.focus_area == FocusArea::Header {
             if let Some((rect, _)) = self
                 .hits

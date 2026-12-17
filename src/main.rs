@@ -198,6 +198,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             with(|a| {
                 if w.0 == 3 {
                     a.files_pump();
+                } else if w.0 == 12 {
+                    a.files_auto_scroll();
                 } else if w.0 == 9 {
                     a.gallery_frame();
                 } else if w.0 == 8 {
@@ -242,6 +244,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let p = pt(l);
                 if a.on_files() && a.tabs[a.index].files.as_mut().unwrap().page.drag(p) {
                     InvalidateRect(Some(h), Some(&a.body()), false);
+                    return;
+                }
+                if a.on_files() && a.files_move(p) {
                     return;
                 }
                 if a.on_gallery() && a.tabs[a.index].gallery.drag(p) {
@@ -402,6 +407,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     }
                     return;
                 }
+                if a.files_press(p, w.0 & 8 != 0, w.0 & 4 != 0) {
+                    return;
+                }
                 if a.gallery_press(p) {
                     a.pressed = "scroll".into();
                     return;
@@ -447,6 +455,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
                 if a.on_files() {
                     a.tabs[a.index].files.as_mut().unwrap().page.release();
+                    a.files_cancel_gesture();
                 }
                 a.pressed.clear();
             });
@@ -459,7 +468,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let mut p = pt(l);
                 let id = a.hit(p);
                 let pressed = std::mem::take(&mut a.pressed);
+                let file_gesture = msg == WM_LBUTTONUP && a.on_files() && a.files_release();
                 ReleaseCapture();
+                if file_gesture {
+                    return;
+                }
                 a.side.end_scroll();
                 if a.on_home() {
                     a.tabs[a.index].home.release();
