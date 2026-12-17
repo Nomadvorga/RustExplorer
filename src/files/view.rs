@@ -798,6 +798,7 @@ impl Page {
                 16
             })
             .max(8);
+        self.media.set_view(self.mode, self.scale);
         self.media.prepare(entries, &self.visible, edge);
         let source = CreateCompatibleDC(Some(dc));
         let saved = SaveDC(dc);

@@ -33,6 +33,7 @@ struct Image {
     request: Request,
     bitmap: Option<Bitmap>,
     icon: Icon,
+    thumbnail: bool,
 }
 struct Cached {
     image: Image,
@@ -59,6 +60,8 @@ pub struct Media {
     sender: Option<mpsc::SyncSender<Image>>,
     cache: HashMap<String, Cached>,
     clock: u64,
+    mode: i32,
+    scale: f32,
 }
 impl Default for Media {
     fn default() -> Self {
@@ -69,6 +72,8 @@ impl Default for Media {
             sender: Some(tx),
             cache: HashMap::new(),
             clock: 0,
+            mode: 0,
+            scale: 1.,
         }
     }
 }
@@ -81,6 +86,11 @@ impl Drop for Media {
     }
 }
 impl Media {
+    /// Supply the view context before prepare; request/cache sizes stay physical.
+    pub fn set_view(&mut self, mode: i32, scale: f32) {
+        self.mode = mode;
+        self.scale = scale.max(0.5);
+    }
     pub fn owner(&self, owner: HWND) {
         self.shared.owner.store(owner.0 as usize, Ordering::Relaxed);
     }
@@ -129,14 +139,14 @@ impl Media {
                 CoUninitialize();
             });
     }
-    fn request(entry: &Entry, edge: i32) -> Request {
+    fn request(entry: &Entry, edge: i32, scale: f32) -> Request {
         let extension = entry
             .path
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        let thumbnail = edge >= 48
+        let thumbnail = edge as f32 > 16. * scale
             && !entry.is_dir
             && matches!(
                 extension.as_str(),
@@ -155,6 +165,7 @@ impl Media {
                     | "webm"
                     | "mkv"
                     | "mov"
+                    | "avi"
             );
         let path = entry.path.to_string_lossy().into_owned();
         let personal = entry.is_dir || matches!(extension.as_str(), "exe" | "lnk" | "url" | "ico");
@@ -213,7 +224,7 @@ impl Media {
         let requests: Vec<_> = visible
             .iter()
             .filter_map(|(i, _)| entries.get(*i))
-            .map(|e| Self::request(e, edge))
+            .map(|e| Self::request(e, edge, self.scale))
             .collect();
         let mut jobs = self.shared.jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.pending.clear();
@@ -259,7 +270,7 @@ impl Media {
         edge: i32,
         rect: windows::Win32::Foundation::RECT,
     ) -> bool {
-        let key = Self::request(entry, edge).key;
+        let key = Self::request(entry, edge, self.scale).key;
         let Some(cached) = self.cache.get(&key) else {
             return false;
         };
@@ -276,25 +287,25 @@ impl Media {
             }
             let w = object.bmWidth.max(1);
             let h = object.bmHeight.abs().max(1);
-            let scale = ((rect.right - rect.left) as f32 / w as f32)
-                .min((rect.bottom - rect.top) as f32 / h as f32)
-                .min(1.);
-            let dw = (w as f32 * scale) as i32;
-            let dh = (h as f32 * scale) as i32;
+            let bounds = image_bounds(rect, edge, w, h, image.thumbnail, self.mode, self.scale);
             let old = SelectObject(source, bitmap.0.into());
-            SetStretchBltMode(dc, COLORONCOLOR);
-            let result = StretchBlt(
+            let result = AlphaBlend(
                 dc,
-                rect.left + (rect.right - rect.left - dw) / 2,
-                rect.top + (rect.bottom - rect.top - dh) / 2,
-                dw,
-                dh,
-                Some(source),
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                source,
                 0,
                 0,
                 w,
                 h,
-                SRCCOPY,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
             )
             .as_bool();
             SelectObject(source, old);
@@ -320,32 +331,70 @@ impl Media {
 }
 unsafe fn load(request: Request) -> Image {
     let mut bitmap = None;
-    if request.thumbnail {
-        if let Ok(item) =
-            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&request.path), None)
-        {
-            if let Ok(factory) = item.cast::<IShellItemImageFactory>() {
+    let mut thumbnail = false;
+    // Icon extraction is also requested at the display resolution. GetImage
+    // returns straight-alpha pixels; only premultiplied DIBs cross to the UI.
+    let offline = request.attributes & (0x1000 | 0x40000 | 0x400000) != 0;
+    if let Ok(item) =
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&request.path), None)
+    {
+        if let Ok(factory) = item.cast::<IShellItemImageFactory>() {
+            if request.thumbnail {
                 let size = SIZE {
                     cx: request.edge,
                     cy: request.edge,
                 };
                 let cached = factory
-                    .GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY)
-                    .ok();
+                    .GetImage(
+                        size,
+                        SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK,
+                    )
+                    .ok()
+                    .map(Bitmap);
                 // Existing cached cloud thumbnails are safe; requesting a decode
                 // for an offline placeholder must not hydrate the user's files.
-                let offline = request.attributes & (0x1000 | 0x40000 | 0x400000) != 0;
-                bitmap = cached
-                    .or_else(|| {
-                        (!offline)
-                            .then(|| {
-                                factory
-                                    .GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)
-                                    .ok()
-                            })
-                            .flatten()
-                    })
-                    .map(Bitmap);
+                // INCACHEONLY may succeed with a smaller cached thumbnail.
+                // Upgrade local images when zooming; retain any cached image
+                // for offline placeholders instead of causing a decode.
+                let sufficient = cached.as_ref().is_some_and(|bitmap| {
+                    let mut object = BITMAP::default();
+                    GetObjectW(
+                        bitmap.0.into(),
+                        size_of::<BITMAP>() as i32,
+                        Some((&mut object as *mut BITMAP).cast()),
+                    );
+                    object.bmWidth.max(object.bmHeight.abs()) >= request.edge
+                });
+                let decoded = if !offline && !sufficient {
+                    factory
+                        .GetImage(size, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK)
+                        .ok()
+                        .map(Bitmap)
+                } else {
+                    None
+                };
+                bitmap = decoded.or(cached).and_then(|bitmap| premultiplied(&bitmap));
+                thumbnail = bitmap.is_some();
+            }
+            if bitmap.is_none() {
+                let flags = SIIGBF_ICONONLY
+                    | SIIGBF_RESIZETOFIT
+                    | if offline {
+                        SIIGBF_MEMORYONLY
+                    } else {
+                        SIIGBF_BIGGERSIZEOK
+                    };
+                bitmap = factory
+                    .GetImage(
+                        SIZE {
+                            cx: request.edge,
+                            cy: request.edge,
+                        },
+                        flags,
+                    )
+                    .ok()
+                    .map(Bitmap)
+                    .and_then(|bitmap| premultiplied(&bitmap));
             }
         }
     }
@@ -357,7 +406,7 @@ unsafe fn load(request: Request) -> Image {
             SHGFI_LARGEICON
         };
     let mut path = request.path.clone();
-    if request.key.starts_with("e:") {
+    if request.key.starts_with("e:") || offline {
         flags |= SHGFI_USEFILEATTRIBUTES;
         path = format!(
             "file.{}",
@@ -386,5 +435,257 @@ unsafe fn load(request: Request) -> Image {
         request,
         bitmap,
         icon: Icon(info.hIcon),
+        thumbnail,
+    }
+}
+
+fn image_bounds(
+    rect: windows::Win32::Foundation::RECT,
+    edge: i32,
+    width: i32,
+    height: i32,
+    thumbnail: bool,
+    mode: i32,
+    scale: f32,
+) -> windows::Win32::Foundation::RECT {
+    let logical = (edge as f32 / scale).round() as i32;
+    let (inset, x, y) = if thumbnail {
+        if logical <= 48 {
+            (3, 0, 2)
+        } else if logical <= 96 {
+            (6, 2, 4)
+        } else {
+            (12, 4, 6)
+        }
+    } else {
+        (0, 0, 0)
+    };
+    let px = |value: i32| (value as f32 * scale).round() as i32;
+    let available = edge.min(rect.right - rect.left).min(rect.bottom - rect.top);
+    let side = (available - px(inset)).max(1);
+    let longest = width.max(height).max(1);
+    let target = side.min(longest);
+    let dw = ((i64::from(width) * i64::from(target) / i64::from(longest)) as i32).max(1);
+    let dh = ((i64::from(height) * i64::from(target) / i64::from(longest)) as i32).max(1);
+    let bottom_aligned = mode == 1 || (mode == 0 && logical > 32);
+    let left = rect.left
+        + if thumbnail {
+            px(x) + (side - dw) / 2
+        } else {
+            (available - dw) / 2
+        };
+    let top = rect.top
+        + if thumbnail {
+            if bottom_aligned {
+                px(y) + side - dh
+            } else {
+                (side - dh) / 2
+            }
+        } else {
+            (available - dh) / 2 + if bottom_aligned { px(2) } else { 0 }
+        };
+    windows::Win32::Foundation::RECT {
+        left,
+        top,
+        right: left + dw,
+        bottom: top + dh,
+    }
+}
+
+unsafe fn premultiplied(bitmap: &Bitmap) -> Option<Bitmap> {
+    let mut object = BITMAP::default();
+    if GetObjectW(
+        bitmap.0.into(),
+        size_of::<BITMAP>() as i32,
+        Some((&mut object as *mut BITMAP).cast()),
+    ) == 0
+    {
+        return None;
+    }
+    let (width, height) = (object.bmWidth, object.bmHeight.checked_abs()?);
+    // A faulty provider cannot force an unbounded allocation on this worker.
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let rows = GetDIBits(
+        dc,
+        bitmap.0,
+        0,
+        height as u32,
+        Some(pixels.as_mut_ptr().cast()),
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(dc);
+    if rows != height {
+        return None;
+    }
+    for pixel in pixels.chunks_exact_mut(4) {
+        if object.bmBitsPixel < 32 {
+            pixel[3] = 255;
+        }
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut bits = std::ptr::null_mut();
+    let result = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+        .ok()
+        .map(Bitmap)?;
+    if bits.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+
+    fn entry(path: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            name: path.into(),
+            is_dir: false,
+            attributes: 0x80,
+            size: 123,
+            modified: 456,
+        }
+    }
+
+    #[test]
+    fn cache_identity_keeps_thumbnail_versions_and_personal_icons_separate() {
+        let original = entry("C:/owned/a.png");
+        let mut changed = original.clone();
+        changed.modified += 1;
+        assert_ne!(
+            Media::request(&original, 96, 1.).key,
+            Media::request(&changed, 96, 1.).key
+        );
+        changed.modified = original.modified;
+        changed.size += 1;
+        assert_ne!(
+            Media::request(&original, 96, 1.).key,
+            Media::request(&changed, 96, 1.).key
+        );
+        assert!(Media::request(&original, 17, 1.).thumbnail);
+        assert!(!Media::request(&original, 24, 1.5).thumbnail);
+        assert_eq!(
+            Media::request(&entry("C:/owned/a.txt"), 256, 1.).key,
+            Media::request(&entry("D:/owned/b.txt"), 256, 1.).key
+        );
+        assert_ne!(
+            Media::request(&entry("C:/owned/a.exe"), 256, 1.).key,
+            Media::request(&entry("D:/owned/b.exe"), 256, 1.).key
+        );
+    }
+
+    #[test]
+    fn native_thumbnail_placement_preserves_aspect_and_small_source_limits() {
+        let rect = RECT {
+            left: 10,
+            top: 20,
+            right: 266,
+            bottom: 276,
+        };
+        assert_eq!(
+            image_bounds(rect, 256, 256, 128, true, 1, 1.),
+            RECT {
+                left: 14,
+                top: 148,
+                right: 258,
+                bottom: 270
+            }
+        );
+        assert_eq!(
+            image_bounds(rect, 256, 24, 12, true, 1, 1.),
+            RECT {
+                left: 124,
+                top: 258,
+                right: 148,
+                bottom: 270
+            }
+        );
+        assert_eq!(
+            image_bounds(rect, 256, 256, 256, false, 1, 1.),
+            RECT {
+                top: 22,
+                bottom: 278,
+                ..rect
+            }
+        );
+        let small = RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        assert_eq!(
+            image_bounds(small, 32, 32, 16, true, 2, 1.),
+            RECT {
+                left: 0,
+                top: 7,
+                right: 29,
+                bottom: 21
+            }
+        );
+    }
+
+    #[test]
+    fn alpha_conversion_copies_the_bitmap_and_premultiplies_once() {
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 2,
+                    biHeight: -1,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let input =
+                Bitmap(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap());
+            let source = [80u8, 160, 240, 128, 100, 150, 200, 0];
+            std::ptr::copy_nonoverlapping(source.as_ptr(), bits.cast(), source.len());
+            let converted = premultiplied(&input).unwrap();
+            let mut object = BITMAP::default();
+            assert_ne!(
+                GetObjectW(
+                    converted.0.into(),
+                    size_of::<BITMAP>() as i32,
+                    Some((&mut object as *mut BITMAP).cast())
+                ),
+                0
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(object.bmBits.cast::<u8>(), 8),
+                &[40, 80, 120, 128, 0, 0, 0, 0]
+            );
+            assert_eq!(std::slice::from_raw_parts(bits.cast::<u8>(), 8), &source);
+        }
     }
 }
