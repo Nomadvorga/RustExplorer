@@ -71,6 +71,18 @@ The current-source checker, source/test/application hashes, hidden desktop names
 installed-command inventory, both theme captures and operation traces are saved
 there. The two existing asynchronous-geometry diagnostic warnings remain.
 
+The final v0.1.5 build repeated the same **97 tests and 13 application checks**
+from the primary checkout. Its source and binary identities, operation evidence
+and both theme captures are recorded separately under
+`C:\Users\PC\RustExplorer-References\parity-20261217\release-0.1.5-disabled-final`.
+The ordinary invocation reports 84 passed and 18 ignored; explicitly running
+all thirteen new desktop-dependent tests leaves five pre-existing checks outside
+this run. [Release protocol](release-0.1.5.md) records the final EXE identity.
+The same final executable passed 245 further GUI assertions and 43 physical OLE
+assertions, including both source buttons and bidirectional Explorer transfers.
+Together with the thirteen application context checks, all 301 assertions passed.
+The release summary audits the nine CSV files and final executable hash.
+
 The current installed-command probe does not expose the disabled AI command seen
 in the earlier native Explorer corpus. The existing discovery paths return
 enabled roots and a hidden registration on this machine's isolated desktop.
